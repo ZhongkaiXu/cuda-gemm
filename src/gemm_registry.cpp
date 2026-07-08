@@ -1,0 +1,30 @@
+#include "gemm/kernels.cuh"
+
+#include <algorithm>
+
+namespace gemm {
+
+std::vector<KernelInfo> registered_kernels() {
+  return {
+      {"naive",
+       "One output element per CUDA thread. Baseline for correctness and profiling.",
+       launch_naive},
+      {"thread_tiled_skeleton",
+       "Placeholder for a future per-thread tile kernel. Currently uses baseline math.",
+       launch_thread_tiled_skeleton},
+      {"shared_tiled_skeleton",
+       "Placeholder for a future shared-memory tiled kernel. Currently uses baseline math.",
+       launch_shared_tiled_skeleton},
+  };
+}
+
+const KernelInfo* find_kernel(const std::string& name) {
+  static const std::vector<KernelInfo> kernels = registered_kernels();
+  const auto it = std::find_if(kernels.begin(), kernels.end(),
+                              [&](const KernelInfo& kernel) {
+                                return kernel.name == name;
+                              });
+  return it == kernels.end() ? nullptr : &(*it);
+}
+
+}  // namespace gemm

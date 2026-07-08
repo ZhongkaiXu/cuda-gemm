@@ -1,0 +1,107 @@
+# CUDA GEMM Optimization Playground
+
+## 项目结构
+
+```text
+.
+├── benchmarks/
+│   └── gemm_bench.cpp          # CUDA kernel 与 cuBLAS benchmark
+├── include/gemm/
+│   ├── common.cuh              # 公共类型、CUDA check、kernel 注册接口
+│   ├── host_utils.hpp          # CPU reference、误差统计、GFLOPS 工具
+│   └── kernels.cuh             # 自定义 kernel launcher 声明
+├── scripts/
+│   └── triton_bench.py         # 可选 Triton benchmark 脚手架
+├── src/
+│   ├── gemm_registry.cpp       # 自定义 kernel 注册表
+│   └── kernels/
+│       ├── naive.cu            # 未优化 baseline
+│       ├── thread_tiled.cu     # 多线程/每线程 tile 优化预留位置
+│       └── shared_tiled.cu     # shared memory tile 优化预留位置
+└── tests/
+    └── gemm_correctness.cpp    # 小尺寸正确性测试
+```
+
+## 计划实现的 kernel 阶段
+
+1. `naive`: 每个 CUDA thread 计算一个 C 矩阵元素，作为正确性和 profiling baseline。
+2. `thread_tiled_skeleton`: 后续用于实现每个 thread 计算多个元素、提升数据复用的版本。
+3. `shared_tiled_skeleton`: 后续用于实现 block-level tiling，把 A/B tile 缓存在 shared memory 中。
+4. 可继续追加 `vectorized_load`、`warp_tiled`、`double_buffer`、`tensor_core` 等版本，每完成一个阶段就在 benchmark 中留下可复现实验结果。
+
+## 构建
+
+需要 CUDA Toolkit、CMake 3.18+，并能链接 cuBLAS。
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
+
+如果 CMake 无法自动识别 GPU 架构，可以手动指定：
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=80
+```
+
+当前租用服务器为 RTX 3090，建议使用：
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
+```
+
+## 正确性测试
+
+```bash
+ctest --test-dir build --output-on-failure
+```
+
+也可以直接运行：
+
+```bash
+./build/gemm_correctness
+```
+
+测试会在小尺寸矩阵上用 CPU reference 检查所有已注册自定义 kernel。
+
+## Benchmark
+
+当前 benchmark 服务器环境记录在 [docs/benchmark_environment.md](docs/benchmark_environment.md)。
+
+列出当前自定义 kernel：
+
+```bash
+./build/gemm_bench --list
+```
+
+运行默认 benchmark：
+
+```bash
+./build/gemm_bench --m 1024 --n 1024 --k 1024 --kernel all --warmup 5 --iters 20
+```
+
+输出是 CSV 格式，包含 backend、kernel、矩阵尺寸、平均耗时、GFLOPS 和误差：
+
+```text
+backend,kernel,m,n,k,avg_ms,gflops,max_abs_err,max_rel_err
+cublas,cublasSgemm,1024,1024,1024,...
+custom,naive,1024,1024,1024,...
+```
+
+## Triton 对比
+
+`scripts/triton_bench.py` 是可选脚手架，用于之后加入 Triton GEMM 实现或接入已有 Triton matmul。当前脚本只保留 benchmark 入口和输出格式，不包含高性能 Triton GEMM kernel。默认会跑 `torch.matmul` 作为 Python 侧参考；当你补好 Triton kernel 后，可以使用 `--backend triton`。
+
+```bash
+python scripts/triton_bench.py --m 1024 --n 1024 --k 1024
+python scripts/triton_bench.py --backend triton --m 1024 --n 1024 --k 1024
+```
+
+## 后续记录建议
+
+每实现一个 kernel 版本，建议记录：
+
+- 使用的优化策略，比如 global memory coalescing、shared memory tiling、register tiling。
+- benchmark 的 GPU 型号、CUDA 版本、矩阵尺寸、warmup/iters。
+- 与上一个自定义版本、cuBLAS、Triton 的性能差距。
+- Nsight Compute 中的关键指标，比如 occupancy、memory throughput、SM utilization。

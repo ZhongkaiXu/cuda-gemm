@@ -1,0 +1,25 @@
+#pragma once
+
+#include "gemm/common.cuh"
+
+namespace gemm {
+
+void launch_naive(const GemmProblem& problem,
+                  const float* a,
+                  const float* b,
+                  float* c,
+                  cudaStream_t stream);
+
+void launch_thread_tiled_skeleton(const GemmProblem& problem,
+                                  const float* a,
+                                  const float* b,
+                                  float* c,
+                                  cudaStream_t stream);
+
+void launch_shared_tiled_skeleton(const GemmProblem& problem,
+                                  const float* a,
+                                  const float* b,
+                                  float* c,
+                                  cudaStream_t stream);
+
+}  // namespace gemm
