@@ -284,3 +284,103 @@ vs cp.async 4x4:                      10180.3 -> 10581.1 GFLOPS，约 +3.94%
 - `2x2`：计算量偏薄，cp.async 收益不明显。
 - `4x4`：计算量足够，但可能牺牲了 warp 数和寄存器压力。
 - `2x4`：在当前 `32x32 output block + Ktile=32 + cp.async double buffer` 组合下更均衡，暂时是这条 FP32 CUDA core 路线里的最好结果。
+
+## 实测结果：cp.async + 4x2 thread tile
+
+继续保持 `32x32 output block + Ktile=32 + cp.async double buffer` 不变，只把 cp.async kernel 的 per-thread tile 从 `2x4` 改成对称的 `4x2`：
+
+```text
+C output block: 32 x 32
+thread tile: 4 x 2
+threads per block: 8 x 16 = 128
+CUDA blockDim: 16 x 8
+K tile: 32
+```
+
+新的测试结果：
+
+```text
+backend,kernel,m,n,k,avg_ms,gflops,max_abs_err,max_rel_err
+cublas,cublasSgemm,1024,1024,1024,0.11433,18783.3,0,0
+custom,naive,1024,1024,1024,0.975206,2202.08,0.000102997,3.59416e-05
+custom,thread_tiled_skeleton,1024,1024,1024,0.975206,2202.08,0.000102997,3.59416e-05
+custom,shared_tiled_skeleton,1024,1024,1024,4.85929,441.934,0.000102997,3.59416e-05
+custom,shared_k_tiled,1024,1024,1024,0.631603,3400.05,0.000102997,3.59416e-05
+custom,shared_thread_tiled,1024,1024,1024,0.2176,9868.95,0.000102997,3.59416e-05
+custom,shared_thread_tiled_double_buffer,1024,1024,1024,0.21888,9811.24,0.000102997,3.59416e-05
+custom,shared_thread_tiled_cp_async,1024,1024,1024,0.171469,12524,0.000102997,3.59416e-05
+```
+
+这次 `shared_thread_tiled_cp_async` 达到 `12524 GFLOPS`，相比 `2x4` 继续明显提升。
+
+和当前对照版本相比：
+
+```text
+vs shared_thread_tiled:               9868.95 -> 12524 GFLOPS，约 +26.90%
+vs shared_thread_tiled_double_buffer: 9811.24 -> 12524 GFLOPS，约 +27.65%
+vs cp.async 2x4:                      10581.1 -> 12524 GFLOPS，约 +18.36%
+vs cp.async 4x4:                      10180.3 -> 12524 GFLOPS，约 +23.02%
+```
+
+这个结果进一步说明，当前性能对 thread tile 的形状非常敏感。`2x4` 和 `4x2` 有相同的 accumulator 数量：
+
+```text
+2x4 = 8 accumulators/thread
+4x2 = 8 accumulators/thread
+```
+
+也有相同的线程数和 warp 数：
+
+```text
+32x32 output / 8 outputs per thread = 128 threads = 4 warps
+```
+
+但 `4x2` 明显更快，说明差异很可能来自线程块形状和 shared memory 访问模式，而不是单纯的计算量。
+
+`4x2` 的 CUDA blockDim 是：
+
+```text
+blockDim.x = 16
+blockDim.y = 8
+```
+
+相比 `2x4` 的：
+
+```text
+blockDim.x = 8
+blockDim.y = 16
+```
+
+`4x2` 让 warp 内线程在 x/列方向上覆盖更多位置。当前 shared memory 中：
+
+```text
+shared_a[row][kk]
+shared_b[kk][col]
+```
+
+计算时每个线程从 `shared_a` 取 4 个行方向元素，从 `shared_b` 取 2 个列方向元素。这个形状可能更适合当前 row-major shared layout 和 warp lane 排布：
+
+- `4x2` 仍然保留 8 accumulator/thread，寄存器压力不像 `4x4` 那么高。
+- `4x2` 保留 128 threads/block，比 `4x4` 的 64 threads/block 有更多 warp 可调度。
+- 相比 `2x4`，`4x2` 在 M 方向复用更多 A 元素，在 N 方向只取 2 个 B 元素，可能减少了某些 shared memory 访问压力或改善了 warp 内访问形状。
+- `blockDim.x=16` 也可能比 `blockDim.x=8` 更适合当前 cooperative loading / compute 的 lane 分布。
+
+当前最重要的观察是：
+
+```text
+2x2  -> cp.async overlap 不够明显
+4x4  -> 计算更厚，但 warp 数少、寄存器压力高
+2x4  -> 128 threads/4 warps 后明显更均衡
+4x2  -> 同样 128 threads/4 warps，但访问形状更好，达到当前最好结果
+```
+
+因此，当前 FP32 CUDA core 路线的最佳配置暂时更新为：
+
+```text
+shared_thread_tiled_cp_async
+C output block: 32 x 32
+K tile: 32
+thread tile: 4 x 2
+CUDA blockDim: 16 x 8
+performance: 12524 GFLOPS
+```
