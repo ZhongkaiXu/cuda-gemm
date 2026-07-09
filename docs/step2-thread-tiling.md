@@ -12,7 +12,7 @@ Step 1 已经验证了 shared memory 的基本作用：只用 shared memory 不�
 - 每个 thread 只计算一个 C 元素。
 - 每个 thread 每轮从 shared memory 读取一行 A tile 和一列 B tile。
 - 每个 thread 只有一个 accumulator：`float acc`。
-- 它隐含 `blockDim.x == blockDim.y == kTileK`，所以每个线程刚好加载 1 个 A 元素和 1 个 B 元素。
+- 它隐含 `blockDim.x == blockDim.y == kSharedKTileK`，所以每个线程刚好加载 1 个 A 元素和 1 个 B 元素。
 
 这个版本已经比 naive 快，但还有明显问题：
 
@@ -77,7 +77,7 @@ acc[tm][tn] += A[tm] * B[tn]
 C output block: 32 x 32
 thread tile: 2 x 2
 threads per block: 16 x 16 = 256
-K tile: 16
+K tile: 32
 ```
 
 含义是：
@@ -103,6 +103,36 @@ for kk in 0..TILE_K:
 ```
 
 最后写回 4 个 C 元素。
+
+## K tile 从 16 改到 32
+
+当前这一步先不改每个线程负责的输出大小，仍然保持 `2x2`。只把 `shared_thread_tiled` 的 K tile 从 `16` 改成 `32`：
+
+```text
+C output block: 32 x 32
+thread tile: 2 x 2
+threads per block: 16 x 16 = 256
+K tile: 32
+```
+
+这个实验主要想观察：每轮搬进 shared memory 的 K 切片变大以后，K 方向循环的轮数会减少，`__syncthreads()` 的次数也会减少。
+
+对应代价是：每轮 shared memory 工作集变大。
+
+```text
+A shared chunk: 32 x 32 = 1024 floats
+B shared chunk: 32 x 32 = 1024 floats
+total shared memory = 2048 floats = 8 KB
+```
+
+和 `K tile = 16` 相比，shared memory 从 4 KB 增加到 8 KB，但仍然不算很大。每轮中，256 个线程协作加载 A/B，所以平均每个线程加载：
+
+```text
+A: 1024 / 256 = 4 floats
+B: 1024 / 256 = 4 floats
+```
+
+也就是每个线程每轮从 global memory 搬 `8` 个 float，然后在这一轮里更新自己的 `2x2` accumulators。这个版本是否更快要靠 benchmark 判断：它减少了同步轮数，但也增加了每轮加载任务和 shared memory 访问跨度。
 
 ## 4x4 尝试
 

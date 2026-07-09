@@ -19,7 +19,7 @@ std::vector<KernelInfo> registered_kernels() {
        "Basic K-tiled shared-memory GEMM. Each block computes a 16x16 C output block.",
        launch_shared_k_tiled},
       {"shared_thread_tiled",
-       "Shared-memory GEMM with 2x2 per-thread register tile over a 32x32 output block.",
+       "Shared-memory GEMM with 2x2 per-thread register tile, K tile 32, over a 32x32 output block.",
        launch_shared_thread_tiled},
   };
 }
