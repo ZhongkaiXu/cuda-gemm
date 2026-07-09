@@ -42,6 +42,14 @@ namespace {
     constexpr int kThreadBlockRows = kOutputBlockRows / kThreadTileM;
     constexpr int kThreadBlockCols = kOutputBlockCols / kThreadTileN;
 
+    // 只给 shared_thread_tiled_cp_async 使用的实验配置。
+    // 保持 block 覆盖 32x32 输出不变，但每个线程从 2x2 改成 4x4，
+    // 这样 block 从 16x16 threads 变成 8x8 threads，每个线程计算量更大。
+    constexpr int kCpAsyncThreadTileM = 4;
+    constexpr int kCpAsyncThreadTileN = 4;
+    constexpr int kCpAsyncBlockRows = kOutputBlockRows / kCpAsyncThreadTileM;
+    constexpr int kCpAsyncBlockCols = kOutputBlockCols / kCpAsyncThreadTileN;
+
     // 学习版 shared memory kernel：不做 K 维度 tile。
     //
     // 每个 block 负责 C 的一个 row/col 矩形区域：
@@ -399,6 +407,53 @@ namespace {
         }
     }
 
+    __device__ __forceinline__ void accumulate_cp_async_thread_tile(
+        const float shared_a[kOutputBlockRows][kThreadTileK],
+        const float shared_b[kThreadTileK][kOutputBlockCols],
+        int local_row0,
+        int local_col0,
+        float acc[kCpAsyncThreadTileM][kCpAsyncThreadTileN])
+    {
+        for (int kk = 0; kk < kThreadTileK; ++kk) {
+            float a_frag[kCpAsyncThreadTileM];
+            float b_frag[kCpAsyncThreadTileN];
+
+            for (int tm = 0; tm < kCpAsyncThreadTileM; ++tm) {
+                a_frag[tm] = shared_a[local_row0 + tm][kk];
+            }
+            for (int tn = 0; tn < kCpAsyncThreadTileN; ++tn) {
+                b_frag[tn] = shared_b[kk][local_col0 + tn];
+            }
+
+            for (int tm = 0; tm < kCpAsyncThreadTileM; ++tm) {
+                for (int tn = 0; tn < kCpAsyncThreadTileN; ++tn) {
+                    acc[tm][tn] += a_frag[tm] * b_frag[tn];
+                }
+            }
+        }
+    }
+
+    __device__ __forceinline__ void store_cp_async_thread_tile(GemmProblem problem,
+        float* __restrict__ c,
+        int row0,
+        int col0,
+        const float acc[kCpAsyncThreadTileM][kCpAsyncThreadTileN])
+    {
+        for (int tm = 0; tm < kCpAsyncThreadTileM; ++tm) {
+            const int row = row0 + tm;
+            if (row >= problem.m) {
+                continue;
+            }
+            for (int tn = 0; tn < kCpAsyncThreadTileN; ++tn) {
+                const int col = col0 + tn;
+                if (col < problem.n) {
+                    const int offset = row * problem.n + col;
+                    c[offset] = problem.alpha * acc[tm][tn] + problem.beta * c[offset];
+                }
+            }
+        }
+    }
+
     // 基础 thread/register tiled GEMM。
     //
     // 这个 kernel 站在 shared_k_tiled 的基础上继续优化：
@@ -530,12 +585,12 @@ namespace {
         const int block_row = blockIdx.y * kOutputBlockRows;
         const int block_col = blockIdx.x * kOutputBlockCols;
 
-        const int row0 = block_row + threadIdx.y * kThreadTileM;
-        const int col0 = block_col + threadIdx.x * kThreadTileN;
-        const int local_row0 = threadIdx.y * kThreadTileM;
-        const int local_col0 = threadIdx.x * kThreadTileN;
+        const int row0 = block_row + threadIdx.y * kCpAsyncThreadTileM;
+        const int col0 = block_col + threadIdx.x * kCpAsyncThreadTileN;
+        const int local_row0 = threadIdx.y * kCpAsyncThreadTileM;
+        const int local_col0 = threadIdx.x * kCpAsyncThreadTileN;
 
-        float acc[kThreadTileM][kThreadTileN] = {};
+        float acc[kCpAsyncThreadTileM][kCpAsyncThreadTileN] = {};
 
         int current_buffer = 0;
         load_thread_tile_to_shared_cp_async(problem, a, b, shared_a[current_buffer],
@@ -555,7 +610,7 @@ namespace {
                     block_row, block_col, tid, threads_per_block);
             }
 
-            accumulate_thread_tile(shared_a[current_buffer],
+            accumulate_cp_async_thread_tile(shared_a[current_buffer],
                 shared_b[current_buffer], local_row0, local_col0, acc);
 
             if (has_next_tile) {
@@ -566,7 +621,7 @@ namespace {
             current_buffer = next_buffer;
         }
 
-        store_thread_tile(problem, c, row0, col0, acc);
+        store_cp_async_thread_tile(problem, c, row0, col0, acc);
     }
 
 } // namespace
@@ -680,7 +735,7 @@ void launch_shared_thread_tiled_cp_async(const GemmProblem& problem,
         throw std::invalid_argument("GEMM dimensions must be positive");
     }
 
-    const dim3 block(kThreadBlockCols, kThreadBlockRows);
+    const dim3 block(kCpAsyncBlockCols, kCpAsyncBlockRows);
     const dim3 grid((problem.n + kOutputBlockCols - 1) / kOutputBlockCols,
         (problem.m + kOutputBlockRows - 1) / kOutputBlockRows);
     shared_thread_tiled_cp_async_kernel<<<grid, block, 0, stream>>>(problem, a, b, c);
