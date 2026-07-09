@@ -134,6 +134,24 @@ B: 1024 / 256 = 4 floats
 
 也就是每个线程每轮从 global memory 搬 `8` 个 float，然后在这一轮里更新自己的 `2x2` accumulators。这个版本是否更快要靠 benchmark 判断：它减少了同步轮数，但也增加了每轮加载任务和 shared memory 访问跨度。
 
+实际在 `1024 x 1024 x 1024` 方阵上测试后，`Ktile=32` 的 `shared_thread_tiled` 有明显提升：
+
+```text
+backend,kernel,m,n,k,avg_ms,gflops,max_abs_err,max_rel_err
+cublas,cublasSgemm,1024,1024,1024,0.115096,18658.2,0,0
+custom,naive,1024,1024,1024,0.97792,2195.97,0.000102997,3.59416e-05
+custom,thread_tiled_skeleton,1024,1024,1024,0.97792,2195.97,0.000102997,3.59416e-05
+custom,shared_tiled_skeleton,1024,1024,1024,5.06716,423.804,0.000102997,3.59416e-05
+custom,shared_k_tiled,1024,1024,1024,0.63447,3384.69,0.000102997,3.59416e-05
+custom,shared_thread_tiled,1024,1024,1024,0.315443,6807.83,0.000102997,3.59416e-05
+```
+
+这次结果里，`shared_thread_tiled` 达到 `6807.83 GFLOPS`。相比 `shared_k_tiled` 的 `3384.69 GFLOPS`，大约提升到 2 倍；相比之前 `Ktile=16` 的 `shared_thread_tiled`，也提升了大约 `1000 GFLOPS`。
+
+这个观察说明：当前 `2x2` thread tile 的基础上，把 K tile 从 16 扩到 32 是有效的。原因大概率是每个 block 沿 K 方向的轮数减少了一半，所以 `__syncthreads()` 次数减少，同时每轮 shared memory 工作集仍然只有 8 KB，没有明显压垮 occupancy。
+
+但这个提升不代表 K tile 可以一直无脑变大。继续增大 K tile 会增加每轮 cooperative loading 的工作量、shared memory 占用和 shared memory 访问跨度。后续如果继续试 `Ktile=64`，应该作为单独实验记录，而不是直接认为越大越好。
+
 ## 4x4 尝试
 
 也尝试过把每个线程负责的输出扩大到 `4x4`，并保持 block 覆盖 `32x32` 输出块：
