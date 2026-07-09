@@ -43,10 +43,10 @@ namespace {
     constexpr int kThreadBlockCols = kOutputBlockCols / kThreadTileN;
 
     // 只给 shared_thread_tiled_cp_async 使用的实验配置。
-    // 保持 block 覆盖 32x32 输出不变，本轮实验把每个线程从 4x2 改成 8x2。
-    // 这样线程网格从 8 rows x 16 cols 变成 4 rows x 16 cols，
-    // 对应 CUDA blockDim = (16, 4)，降低到 64 threads/2 warps，测试更厚 M 方向 tile 的影响。
-    constexpr int kCpAsyncThreadTileM = 8;
+    // 保持 block 覆盖 32x32 输出不变，当前最佳实验配置是每个线程计算 4x2。
+    // 对应 CUDA blockDim = (16, 8)，保持 128 threads/4 warps，
+    // 在寄存器压力、warp 数和 shared memory 访问形状之间取得较好平衡。
+    constexpr int kCpAsyncThreadTileM = 4;
     constexpr int kCpAsyncThreadTileN = 2;
     constexpr int kCpAsyncBlockRows = kOutputBlockRows / kCpAsyncThreadTileM;
     constexpr int kCpAsyncBlockCols = kOutputBlockCols / kCpAsyncThreadTileN;
@@ -377,17 +377,15 @@ namespace {
         //   tid 负责 vec_idx = tid, tid + threads_per_block,
         //                     tid + 2 * threads_per_block, ...
         //
-        // 当前 cp.async 实验配置的 block 是 16x4，也就是 64 threads。因此每个线程
-        // 对 A 做 256 / 64 = 4 个 float4 copy，对 B 也做 4 个 float4 copy。
+        // 当前 cp.async 实验配置的 block 是 16x8，也就是 128 threads。因此每个线程
+        // 对 A 做 256 / 128 = 2 个 float4 copy，对 B 也做 2 个 float4 copy。
         // 例如 tid=0 时：
-        //   A vec_idx = 0, 64, 128, 192
-        //     -> shared_a[0][0:4], shared_a[8][0:4],
-        //        shared_a[16][0:4], shared_a[24][0:4]
-        //     -> global A 对应 A[block_row + 0/8/16/24, k0 + 0 : k0 + 4)
-        //   B vec_idx = 0, 64, 128, 192
-        //     -> shared_b[0][0:4], shared_b[8][0:4],
-        //        shared_b[16][0:4], shared_b[24][0:4]
-        //     -> global B 对应 B[k0 + 0/8/16/24, block_col + 0 : block_col + 4)
+        //   A vec_idx = 0, 128
+        //     -> shared_a[0][0:4], shared_a[16][0:4]
+        //     -> global A 对应 A[block_row + 0/16, k0 + 0 : k0 + 4)
+        //   B vec_idx = 0, 128
+        //     -> shared_b[0][0:4], shared_b[16][0:4]
+        //     -> global B 对应 B[k0 + 0/16, block_col + 0 : block_col + 4)
         //
         // 再比如 tid=1 会搬同样几行上的下一组 4 个连续 float：
         //   A/B 的 local_k 或 local_col 从 0 变成 4，即 [4:8)。

@@ -384,3 +384,39 @@ thread tile: 4 x 2
 CUDA blockDim: 16 x 8
 performance: 12524 GFLOPS
 ```
+
+## 实测结果：cp.async + 8x2 thread tile
+
+接着尝试把 M 方向 thread tile 继续加厚，从 `4x2` 改成 `8x2`：
+
+```text
+C output block: 32 x 32
+thread tile: 8 x 2
+threads per block: 4 x 16 = 64
+CUDA blockDim: 16 x 4
+K tile: 32
+```
+
+测试结果：
+
+```text
+backend,kernel,m,n,k,avg_ms,gflops,max_abs_err,max_rel_err
+cublas,cublasSgemm,1024,1024,1024,0.114586,18741.3,0,0
+custom,naive,1024,1024,1024,0.978534,2194.59,0.000102997,3.59416e-05
+custom,thread_tiled_skeleton,1024,1024,1024,0.97879,2194.02,0.000102997,3.59416e-05
+custom,shared_tiled_skeleton,1024,1024,1024,5.33693,402.382,0.000102997,3.59416e-05
+custom,shared_k_tiled,1024,1024,1024,0.748954,2867.31,0.000102997,3.59416e-05
+custom,shared_thread_tiled,1024,1024,1024,0.243558,8817.12,0.000102997,3.59416e-05
+custom,shared_thread_tiled_double_buffer,1024,1024,1024,0.218624,9822.73,0.000102997,3.59416e-05
+custom,shared_thread_tiled_cp_async,1024,1024,1024,0.21376,10046.2,0.000102997,3.59416e-05
+```
+
+`8x2` 只有 `10046.2 GFLOPS`，明显低于 `4x2` 的 `12524 GFLOPS`。
+
+这个退步说明继续加厚 per-thread tile 并不是收益方向。`8x2` 虽然把每线程计算量提高到 `8x2x32 = 512 FMA/thread/Ktile`，但也带来：
+
+- accumulator 从 `8` 个增加到 `16` 个，寄存器压力上升。
+- block 从 `128 threads / 4 warps` 降到 `64 threads / 2 warps`，可调度 warp 数减少。
+- 每个线程负责的 cp.async copy 数变多，copy issue 压力更集中。
+
+因此保留 `4x2` 作为当前 FP32 CUDA core 路线的最佳配置，后续不继续沿 `8x2` 加厚方向推进。
