@@ -20,8 +20,8 @@ namespace {
     // shared_thread_tiled 覆盖的 C 输出块大小。
     // 注意这里不是 CUDA blockDim；thread tiling 后，一个线程会计算多个输出元素，
     // 所以 C 输出块大小和线程块大小不再相等。
-    constexpr int kOutputBlockRows = 16;
-    constexpr int kOutputBlockCols = 16;
+    constexpr int kOutputBlockRows = 32;
+    constexpr int kOutputBlockCols = 32;
 
     // K 方向 tile 大小。每一轮 k0 只处理 K 维度上的 kTileK 个元素。
     constexpr int kTileK = 16;
@@ -33,7 +33,7 @@ namespace {
     constexpr int kThreadTileN = 2;
 
     // shared_thread_tiled 使用的 CUDA block 形状。
-    // 例如输出块是 16x16，每个线程算 2x2，那么只需要 8x8 个线程。
+    // 例如输出块是 32x32，每个线程算 2x2，那么需要 16x16 个线程。
     constexpr int kThreadBlockRows = kOutputBlockRows / kThreadTileM;
     constexpr int kThreadBlockCols = kOutputBlockCols / kThreadTileN;
 
@@ -179,9 +179,9 @@ namespace {
     // 基础 thread/register tiled GEMM。
     //
     // 这个 kernel 站在 shared_k_tiled 的基础上继续优化：
-    //   C output block: 16 x 16
+    //   C output block: 32 x 32
     //   K tile:       16
-    //   thread block: 8 x 8
+    //   thread block: 16 x 16
     //   每个 thread:  2 x 2 个 C 元素
     //
     // shared_k_tiled 是每个线程只算一个 C 元素，这里每个线程维护 4 个
@@ -191,8 +191,8 @@ namespace {
         const float* __restrict__ b,
         float* __restrict__ c)
     {
-        // 共享内存里存放 A 的 16 rows x 16 K 切片，以及 B 的 16 K x 16 cols 切片。
-        // ktile还是16，blk是8x8，所以每个线程负责2x2个C元素，blk覆盖的C输出块是16x16。
+        // 共享内存里存放 A 的 32 rows x 16 K 切片，以及 B 的 16 K x 32 cols 切片。
+        // ktile还是16，blk是16x16，所以每个线程负责2x2个C元素，blk覆盖的C输出块是32x32。
         __shared__ float shared_a[kOutputBlockRows][kTileK];
         __shared__ float shared_b[kTileK][kOutputBlockCols];
 
@@ -207,13 +207,11 @@ namespace {
         const int row0 = block_row + threadIdx.y * kThreadTileM;
         const int col0 = block_col + threadIdx.x * kThreadTileN;
 
-        float acc00 = 0.0f;
-        float acc01 = 0.0f;
-        float acc10 = 0.0f;
-        float acc11 = 0.0f;
+        float acc[kThreadTileM][kThreadTileN] = {};
 
         for (int k0 = 0; k0 < problem.k; k0 += kTileK) {
-            // 64 个线程协作加载 A 的 16 rows x 16 K 切片。
+            // 256 个线程协作加载 A 的 32 rows x 16 K 切片。
+            // A 切片一共 512 个元素，所以平均每个线程加载 2 个 A 元素。
             for (int idx = tid; idx < kOutputBlockRows * kTileK; idx += threads_per_block) {
                 // 每轮加载threads per blk个
                 // idx：1d坐标
@@ -231,7 +229,8 @@ namespace {
                 }
             }
 
-            // 64 个线程协作加载 B 的 16 K x 16 cols 切片。
+            // 256 个线程协作加载 B 的 16 K x 32 cols 切片。
+            // B 切片一共 512 个元素，所以平均每个线程加载 2 个 B 元素。
             for (int idx = tid; idx < kTileK * kOutputBlockCols; idx += threads_per_block) {
                 const int local_k = idx / kOutputBlockCols;
                 const int local_col = idx % kOutputBlockCols;
@@ -249,43 +248,41 @@ namespace {
 
             // 当前线程负责的 2x2 个 C 元素在 shared memory 中的局部行/列号（左上角）
             const int local_row0 = threadIdx.y * kThreadTileM;
-            const int local_row1 = local_row0 + 1;
             const int local_col0 = threadIdx.x * kThreadTileN;
-            const int local_col1 = local_col0 + 1;
 
             for (int kk = 0; kk < kTileK; ++kk) {
-                const float a0 = shared_a[local_row0][kk];
-                const float a1 = shared_a[local_row1][kk];
-                const float b0 = shared_b[kk][local_col0];
-                const float b1 = shared_b[kk][local_col1];
+                float a_frag[kThreadTileM];
+                float b_frag[kThreadTileN];
 
-                acc00 += a0 * b0;
-                acc01 += a0 * b1;
-                acc10 += a1 * b0;
-                acc11 += a1 * b1;
+                for (int tm = 0; tm < kThreadTileM; ++tm) {
+                    a_frag[tm] = shared_a[local_row0 + tm][kk];
+                }
+                for (int tn = 0; tn < kThreadTileN; ++tn) {
+                    b_frag[tn] = shared_b[kk][local_col0 + tn];
+                }
+
+                for (int tm = 0; tm < kThreadTileM; ++tm) {
+                    for (int tn = 0; tn < kThreadTileN; ++tn) {
+                        acc[tm][tn] += a_frag[tm] * b_frag[tn];
+                    }
+                }
             }
 
             __syncthreads();
         }
 
-        const int row1 = row0 + 1;
-        const int col1 = col0 + 1;
-
-        if (row0 < problem.m && col0 < problem.n) {
-            const int offset = row0 * problem.n + col0;
-            c[offset] = problem.alpha * acc00 + problem.beta * c[offset];
-        }
-        if (row0 < problem.m && col1 < problem.n) {
-            const int offset = row0 * problem.n + col1;
-            c[offset] = problem.alpha * acc01 + problem.beta * c[offset];
-        }
-        if (row1 < problem.m && col0 < problem.n) {
-            const int offset = row1 * problem.n + col0;
-            c[offset] = problem.alpha * acc10 + problem.beta * c[offset];
-        }
-        if (row1 < problem.m && col1 < problem.n) {
-            const int offset = row1 * problem.n + col1;
-            c[offset] = problem.alpha * acc11 + problem.beta * c[offset];
+        for (int tm = 0; tm < kThreadTileM; ++tm) {
+            const int row = row0 + tm;
+            if (row >= problem.m) {
+                continue;
+            }
+            for (int tn = 0; tn < kThreadTileN; ++tn) {
+                const int col = col0 + tn;
+                if (col < problem.n) {
+                    const int offset = row * problem.n + col;
+                    c[offset] = problem.alpha * acc[tm][tn] + problem.beta * c[offset];
+                }
+            }
         }
     }
 

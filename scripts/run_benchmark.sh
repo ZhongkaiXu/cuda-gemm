@@ -7,7 +7,7 @@ BUILD_TYPE="${BUILD_TYPE:-Release}"
 CUDA_ARCH="${CUDA_ARCH:-86}"
 JOBS="${JOBS:-$(nproc)}"
 
-KERNEL="${KERNEL:-naive}"
+KERNEL="${KERNEL:-all}"
 M="${M:-1024}"
 N="${N:-1024}"
 K="${K:-1024}"

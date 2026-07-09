@@ -60,10 +60,7 @@ thread tiling 后，每个线程算多个 C：
 load 多个 A value
 load 多个 B value
 
-acc00 += A0 * B0
-acc01 += A0 * B1
-acc10 += A1 * B0
-acc11 += A1 * B1
+acc[tm][tn] += A[tm] * B[tn]
 ```
 
 这样做的目标是：
@@ -77,40 +74,32 @@ acc11 += A1 * B1
 先不要做太复杂，可以从这个版本开始：
 
 ```text
-C output block: 16 x 16
+C output block: 32 x 32
 thread tile: 2 x 2
-threads per block: 8 x 8 = 64
+threads per block: 16 x 16 = 256
 K tile: 16
 ```
 
 含义是：
 
-- 一个 block 仍然计算 `16x16` 个 C 元素。
-- 但每个 thread 计算 `2x2` 个 C 元素。
-- 所以 block 内只需要 `8x8` 个线程。
+- 一个 block 计算 `32x32` 个 C 元素。
+- 每个 thread 计算 `2x2` 个 C 元素。
+- 所以 block 内需要 `16x16` 个线程。
 
 每个线程负责的输出位置类似：
 
 ```text
 row0 = block_row + threadIdx.y * 2
-row1 = row0 + 1
 col0 = block_col + threadIdx.x * 2
-col1 = col0 + 1
 ```
 
 每轮 K tile 内部做：
 
 ```text
 for kk in 0..TILE_K:
-    a0 = shared_a[row0_local][kk]
-    a1 = shared_a[row1_local][kk]
-    b0 = shared_b[kk][col0_local]
-    b1 = shared_b[kk][col1_local]
-
-    acc00 += a0 * b0
-    acc01 += a0 * b1
-    acc10 += a1 * b0
-    acc11 += a1 * b1
+    load A fragment: 2 values
+    load B fragment: 2 values
+    update 2x2 accumulators
 ```
 
 最后写回 4 个 C 元素。
