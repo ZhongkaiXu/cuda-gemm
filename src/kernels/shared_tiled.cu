@@ -8,6 +8,9 @@ namespace {
 
     constexpr int kBlockRows = 8;
     constexpr int kBlockCols = 8;
+    constexpr int kTileM = 16;
+    constexpr int kTileN = 16;
+    constexpr int kTileK = 16;
 
     // 学习版 shared memory kernel：不做 K 维度 tile。
     //
@@ -83,6 +86,61 @@ namespace {
         c[offset] = problem.alpha * acc + problem.beta * c[offset];
     }
 
+    // 基础 K-tiled shared memory GEMM。
+    //
+    // 每个 block 负责 C 的一个 16x16 tile。这里沿 K 维度分段：
+    //   A tile: 16 x 16
+    //   B tile: 16 x 16
+    //
+    // 每轮只把一个小 tile 搬进 shared memory，计算一段 partial sum，
+    // 然后进入下一个 K tile。这个版本仍是教学版：每个线程只算一个 C 元素。
+    __global__ void shared_k_tiled_kernel(GemmProblem problem,
+        const float* __restrict__ a,
+        const float* __restrict__ b,
+        float* __restrict__ c)
+    {
+        __shared__ float shared_a[kTileM][kTileK];
+        __shared__ float shared_b[kTileK][kTileN];
+
+        const int local_row = threadIdx.y;
+        const int local_col = threadIdx.x;
+        const int row = blockIdx.y * kTileM + local_row;
+        const int col = blockIdx.x * kTileN + local_col;
+
+        float acc = 0.0f;
+
+        for (int k0 = 0; k0 < problem.k; k0 += kTileK) {
+            const int a_col = k0 + local_col;
+            const int b_row = k0 + local_row;
+
+            if (row < problem.m && a_col < problem.k) {
+                shared_a[local_row][local_col] = a[row * problem.k + a_col];
+            } else {
+                shared_a[local_row][local_col] = 0.0f;
+            }
+
+            if (b_row < problem.k && col < problem.n) {
+                shared_b[local_row][local_col] = b[b_row * problem.n + col];
+            } else {
+                shared_b[local_row][local_col] = 0.0f;
+            }
+
+            __syncthreads();
+
+            for (int kk = 0; kk < kTileK; ++kk) {
+                acc += shared_a[local_row][kk] * shared_b[kk][local_col];
+            }
+
+            // 等所有线程都用完当前 shared tile，再进入下一轮覆盖 shared memory。
+            __syncthreads();
+        }
+
+        if (row < problem.m && col < problem.n) {
+            const int offset = row * problem.n + col;
+            c[offset] = problem.alpha * acc + problem.beta * c[offset];
+        }
+    }
+
 } // namespace
 
 void launch_shared_tiled_skeleton(const GemmProblem& problem,
@@ -121,6 +179,23 @@ void launch_shared_tiled_skeleton(const GemmProblem& problem,
 
     shared_tiled_skeleton_kernel<<<grid, block, shared_bytes, stream>>>(problem, a,
         b, c);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_shared_k_tiled(const GemmProblem& problem,
+    const float* a,
+    const float* b,
+    float* c,
+    cudaStream_t stream)
+{
+    if (problem.m <= 0 || problem.n <= 0 || problem.k <= 0) {
+        throw std::invalid_argument("GEMM dimensions must be positive");
+    }
+
+    const dim3 block(kTileN, kTileM);
+    const dim3 grid((problem.n + kTileN - 1) / kTileN,
+        (problem.m + kTileM - 1) / kTileM);
+    shared_k_tiled_kernel<<<grid, block, 0, stream>>>(problem, a, b, c);
     CUDA_CHECK(cudaGetLastError());
 }
 

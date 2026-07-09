@@ -15,6 +15,9 @@ std::vector<KernelInfo> registered_kernels() {
       {"shared_tiled_skeleton",
        "Learning kernel: load each block's A rows and B columns into shared memory without K-tiling.",
        launch_shared_tiled_skeleton},
+      {"shared_k_tiled",
+       "Basic K-tiled shared-memory GEMM. Each block computes a 16x16 C tile.",
+       launch_shared_k_tiled},
   };
 }
 

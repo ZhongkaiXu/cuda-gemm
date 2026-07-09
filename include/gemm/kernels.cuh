@@ -22,4 +22,10 @@ void launch_shared_tiled_skeleton(const GemmProblem& problem,
                                   float* c,
                                   cudaStream_t stream);
 
+void launch_shared_k_tiled(const GemmProblem& problem,
+                           const float* a,
+                           const float* b,
+                           float* c,
+                           cudaStream_t stream);
+
 }  // namespace gemm
