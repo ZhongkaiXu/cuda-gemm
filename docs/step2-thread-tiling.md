@@ -26,7 +26,7 @@ Step 1 已经验证了 shared memory 的基本作用：只用 shared memory 不�
 Step 2 可以让一个 thread 计算多个 C 元素，例如：
 
 ```text
-每个 thread 计算 2x2 个 C 元素
+每个 thread 计算 4x4 个 C 元素
 ```
 
 也就是一个线程不再只有：
@@ -38,8 +38,9 @@ acc
 而是有：
 
 ```text
-acc00, acc01
-acc10, acc11
+acc00 ... acc03
+...
+acc30 ... acc33
 ```
 
 这样每次从 shared memory 读到的 A/B 数据，可以在寄存器里参与多个输出元素的计算。
@@ -75,34 +76,34 @@ acc[tm][tn] += A[tm] * B[tn]
 
 ```text
 C output block: 32 x 32
-thread tile: 2 x 2
-threads per block: 16 x 16 = 256
+thread tile: 4 x 4
+threads per block: 8 x 8 = 64
 K tile: 16
 ```
 
 含义是：
 
 - 一个 block 计算 `32x32` 个 C 元素。
-- 每个 thread 计算 `2x2` 个 C 元素。
-- 所以 block 内需要 `16x16` 个线程。
+- 每个 thread 计算 `4x4` 个 C 元素。
+- 所以 block 内需要 `8x8` 个线程。
 
 每个线程负责的输出位置类似：
 
 ```text
-row0 = block_row + threadIdx.y * 2
-col0 = block_col + threadIdx.x * 2
+row0 = block_row + threadIdx.y * 4
+col0 = block_col + threadIdx.x * 4
 ```
 
 每轮 K tile 内部做：
 
 ```text
 for kk in 0..TILE_K:
-    load A fragment: 2 values
-    load B fragment: 2 values
-    update 2x2 accumulators
+    load A fragment: 4 values
+    load B fragment: 4 values
+    update 4x4 accumulators
 ```
 
-最后写回 4 个 C 元素。
+最后写回 16 个 C 元素。
 
 ## 预期
 
