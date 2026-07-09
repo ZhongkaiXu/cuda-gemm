@@ -200,3 +200,87 @@ vs shared_thread_tiled_double_buffer: 9754.2  -> 10180.3 GFLOPS，约 +4.37%
 这个结果验证了一个重要观察：`cp.async` 需要足够的 current tile 计算量，才更可能把 next tile 的 copy latency 藏起来。之前 `2x2` 时计算量太少，async copy 和普通 load 差别不明显；改成 `4x4` 后，每个线程维护 16 个 accumulator，current tile 计算更重，pipeline 更容易发挥作用。
 
 当然，`4x4` 也会增加寄存器压力、减少 block 内线程数和 warp 数，所以它不是无条件更好。当前结果说明：在这个 `32x32 output block + Ktile=32 + cp.async double buffer` 组合下，`4x4` 是有效的。
+
+## 实测结果：cp.async + 2x4 thread tile
+
+随后继续只修改 `shared_thread_tiled_cp_async`，保持：
+
+- C output block 仍然是 `32x32`。
+- K tile 仍然是 `32`。
+- cp.async double buffer 结构不变。
+- `shared_thread_tiled` 和 `shared_thread_tiled_double_buffer` 仍然保持 `2x2`。
+
+这次把 cp.async kernel 的 per-thread tile 从 `4x4` 改成 `2x4`：
+
+```text
+C output block: 32 x 32
+thread tile: 2 x 4
+threads per block: 16 x 8 = 128
+CUDA blockDim: 8 x 16
+K tile: 32
+```
+
+新的测试结果：
+
+```text
+backend,kernel,m,n,k,avg_ms,gflops,max_abs_err,max_rel_err
+cublas,cublasSgemm,1024,1024,1024,0.114483,18758.1,0,0
+custom,naive,1024,1024,1024,0.978125,2195.51,0.000102997,3.59416e-05
+custom,thread_tiled_skeleton,1024,1024,1024,0.978227,2195.28,0.000102997,3.59416e-05
+custom,shared_tiled_skeleton,1024,1024,1024,5.34436,401.823,0.000102997,3.59416e-05
+custom,shared_k_tiled,1024,1024,1024,0.748952,2867.32,0.000102997,3.59416e-05
+custom,shared_thread_tiled,1024,1024,1024,0.243712,8811.56,0.000102997,3.59416e-05
+custom,shared_thread_tiled_double_buffer,1024,1024,1024,0.220058,9758.73,0.000102997,3.59416e-05
+custom,shared_thread_tiled_cp_async,1024,1024,1024,0.202955,10581.1,0.000102997,3.59416e-05
+```
+
+这次 `shared_thread_tiled_cp_async` 达到 `10581.1 GFLOPS`，比之前的 `4x4` 版本继续提升。
+
+和当前对照版本相比：
+
+```text
+vs shared_thread_tiled:               8811.56 -> 10581.1 GFLOPS，约 +20.08%
+vs shared_thread_tiled_double_buffer: 9758.73 -> 10581.1 GFLOPS，约 +8.43%
+vs cp.async 4x4:                      10180.3 -> 10581.1 GFLOPS，约 +3.94%
+```
+
+这个结果说明：当前 kernel 不只是需要“更大的 per-thread compute”，还需要在 per-thread compute、寄存器压力、block 内 warp 数之间找到平衡。
+
+`4x4` 相比 `2x2` 的提升说明，增加每个线程的 accumulator 数量可以提高 arithmetic intensity，让 current tile 的计算更容易覆盖 next tile 的 cp.async copy latency。但 `4x4` 只有：
+
+```text
+32x32 output / 4x4 per thread = 8x8 threads = 64 threads = 2 warps
+```
+
+这会带来两个潜在问题：
+
+- 每个线程有 `16` 个 accumulator，寄存器压力更高。
+- 每个 block 只有 `2` 个 warp，调度器可切换的 warp 较少，隐藏延迟的能力有限。
+
+`2x4` 则变成：
+
+```text
+32x32 output / 2x4 per thread = 16x8 threads = 128 threads = 4 warps
+```
+
+它的特点是：
+
+- 每个线程只有 `8` 个 accumulator，寄存器压力比 `4x4` 小。
+- 每个 block 有 `4` 个 warp，比 `4x4` 版本多一倍，更有利于 warp scheduler 隐藏延迟。
+- 每个线程每个 K tile 的 FMA 数从 `4x4x32 = 512` 降到 `2x4x32 = 256`，但 block 总计算量不变，且更分散到更多线程上。
+- cooperative loading 中，每个线程发起的 cp.async 数量也减少；对于 `32x32` A/B tile，`4x4` 时 `64` 线程平均每人搬 A/B 各 `4` 个 `float4`，`2x4` 时 `128` 线程平均每人搬 A/B 各 `2` 个 `float4`。
+
+因此，`2x4` 在这个实验中可能更好地平衡了：
+
+```text
+足够的计算量
++ 较低的寄存器压力
++ 更多 warp/block
++ 更分散的 cp.async issue 压力
+```
+
+当前观察：
+
+- `2x2`：计算量偏薄，cp.async 收益不明显。
+- `4x4`：计算量足够，但可能牺牲了 warp 数和寄存器压力。
+- `2x4`：在当前 `32x32 output block + Ktile=32 + cp.async double buffer` 组合下更均衡，暂时是这条 FP32 CUDA core 路线里的最好结果。

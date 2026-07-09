@@ -43,11 +43,11 @@ namespace {
     constexpr int kThreadBlockCols = kOutputBlockCols / kThreadTileN;
 
     // 只给 shared_thread_tiled_cp_async 使用的实验配置。
-    // 保持 block 覆盖 32x32 输出不变，本轮实验把每个线程从 4x4 改成 2x4。
-    // 这样线程网格从 8 rows x 8 cols 变成 16 rows x 8 cols，
-    // 对应 CUDA blockDim = (8, 16)，增加 warp 数并降低单线程寄存器压力。
-    constexpr int kCpAsyncThreadTileM = 2;
-    constexpr int kCpAsyncThreadTileN = 4;
+    // 保持 block 覆盖 32x32 输出不变，本轮实验把每个线程从 2x4 改成 4x2。
+    // 这样线程网格从 16 rows x 8 cols 变成 8 rows x 16 cols，
+    // 对应 CUDA blockDim = (16, 8)，保持 128 threads/4 warps，测试行列方向的影响。
+    constexpr int kCpAsyncThreadTileM = 4;
+    constexpr int kCpAsyncThreadTileN = 2;
     constexpr int kCpAsyncBlockRows = kOutputBlockRows / kCpAsyncThreadTileM;
     constexpr int kCpAsyncBlockCols = kOutputBlockCols / kCpAsyncThreadTileN;
 
@@ -377,7 +377,7 @@ namespace {
         //   tid 负责 vec_idx = tid, tid + threads_per_block,
         //                     tid + 2 * threads_per_block, ...
         //
-        // 当前 cp.async 实验配置的 block 是 8x16，也就是 128 threads。因此每个线程
+        // 当前 cp.async 实验配置的 block 是 16x8，也就是 128 threads。因此每个线程
         // 对 A 做 256 / 128 = 2 个 float4 copy，对 B 也做 2 个 float4 copy。
         // 例如 tid=0 时：
         //   A vec_idx = 0, 128
