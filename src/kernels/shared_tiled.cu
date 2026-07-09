@@ -28,12 +28,12 @@ namespace {
 
     // 每个线程负责的小 C 输出块大小。
     // kThreadTileM 表示每个线程负责多少行 C，kThreadTileN 表示每个线程负责多少列 C。
-    // 当前每个线程计算 4x4 = 16 个 C 元素。
-    constexpr int kThreadTileM = 4;
-    constexpr int kThreadTileN = 4;
+    // 当前每个线程计算 2x2 = 4 个 C 元素。
+    constexpr int kThreadTileM = 2;
+    constexpr int kThreadTileN = 2;
 
     // shared_thread_tiled 使用的 CUDA block 形状。
-    // 例如输出块是 32x32，每个线程算 4x4，那么需要 8x8 个线程。
+    // 例如输出块是 32x32，每个线程算 2x2，那么需要 16x16 个线程。
     constexpr int kThreadBlockRows = kOutputBlockRows / kThreadTileM;
     constexpr int kThreadBlockCols = kOutputBlockCols / kThreadTileN;
 
@@ -181,10 +181,10 @@ namespace {
     // 这个 kernel 站在 shared_k_tiled 的基础上继续优化：
     //   C output block: 32 x 32
     //   K tile:       16
-    //   thread block: 8 x 8
-    //   每个 thread:  4 x 4 个 C 元素
+    //   thread block: 16 x 16
+    //   每个 thread:  2 x 2 个 C 元素
     //
-    // shared_k_tiled 是每个线程只算一个 C 元素，这里每个线程维护 16 个
+    // shared_k_tiled 是每个线程只算一个 C 元素，这里每个线程维护 4 个
     // accumulator，让从 shared memory 读出来的 A/B 数据在寄存器里复用。
     __global__ void shared_thread_tiled_kernel(GemmProblem problem,
         const float* __restrict__ a,
@@ -192,7 +192,7 @@ namespace {
         float* __restrict__ c)
     {
         // 共享内存里存放 A 的 32 rows x 16 K 切片，以及 B 的 16 K x 32 cols 切片。
-        // ktile还是16，blk是8x8，所以每个线程负责4x4个C元素，blk覆盖的C输出块是32x32。
+        // ktile还是16，blk是16x16，所以每个线程负责2x2个C元素，blk覆盖的C输出块是32x32。
         __shared__ float shared_a[kOutputBlockRows][kTileK];
         __shared__ float shared_b[kTileK][kOutputBlockCols];
 
@@ -203,15 +203,15 @@ namespace {
         const int block_row = blockIdx.y * kOutputBlockRows;
         const int block_col = blockIdx.x * kOutputBlockCols;
 
-        // 当前线程负责的C输出的起始行/列（全局，4*4的左上角位置）
+        // 当前线程负责的C输出的起始行/列（全局，2*2的左上角位置）
         const int row0 = block_row + threadIdx.y * kThreadTileM;
         const int col0 = block_col + threadIdx.x * kThreadTileN;
 
         float acc[kThreadTileM][kThreadTileN] = {};
 
         for (int k0 = 0; k0 < problem.k; k0 += kTileK) {
-            // 64 个线程协作加载 A 的 32 rows x 16 K 切片。
-            // A 切片一共 512 个元素，所以平均每个线程加载 8 个 A 元素。
+            // 256 个线程协作加载 A 的 32 rows x 16 K 切片。
+            // A 切片一共 512 个元素，所以平均每个线程加载 2 个 A 元素。
             for (int idx = tid; idx < kOutputBlockRows * kTileK; idx += threads_per_block) {
                 // 每轮加载threads per blk个
                 // idx：1d坐标
@@ -229,8 +229,8 @@ namespace {
                 }
             }
 
-            // 64 个线程协作加载 B 的 16 K x 32 cols 切片。
-            // B 切片一共 512 个元素，所以平均每个线程加载 8 个 B 元素。
+            // 256 个线程协作加载 B 的 16 K x 32 cols 切片。
+            // B 切片一共 512 个元素，所以平均每个线程加载 2 个 B 元素。
             for (int idx = tid; idx < kTileK * kOutputBlockCols; idx += threads_per_block) {
                 const int local_k = idx / kOutputBlockCols;
                 const int local_col = idx % kOutputBlockCols;
@@ -246,7 +246,7 @@ namespace {
 
             __syncthreads();
 
-            // 当前线程负责的 4x4 个 C 元素在 shared memory 中的局部行/列号（左上角）
+            // 当前线程负责的 2x2 个 C 元素在 shared memory 中的局部行/列号（左上角）
             const int local_row0 = threadIdx.y * kThreadTileM;
             const int local_col0 = threadIdx.x * kThreadTileN;
 

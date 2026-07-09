@@ -28,7 +28,7 @@
 2. `thread_tiled_skeleton`: 后续用于实现每个 thread 计算多个元素、提升数据复用的版本。
 3. `shared_tiled_skeleton`: shared memory 学习版。当前不做 K 维度 tile，只把每个 block 负责的 A 行和 B 列直接加载到 shared memory。
 4. `shared_k_tiled`: 基础 K 维度 tiled shared memory 版本，每个 block 计算一个 `16x16` C 输出块。
-5. `shared_thread_tiled`: 在 K-tiled shared memory 基础上，每个 block 覆盖 `32x32` 输出，每个 thread 计算 `4x4` 个 C 元素。
+5. `shared_thread_tiled`: 在 K-tiled shared memory 基础上，每个 block 覆盖 `32x32` 输出，每个 thread 计算 `2x2` 个 C 元素。
 6. 可继续追加 `vectorized_load`、`warp_tiled`、`double_buffer`、`tensor_core` 等版本，每完成一个阶段就在 benchmark 中留下可复现实验结果。
 
 ## 构建
