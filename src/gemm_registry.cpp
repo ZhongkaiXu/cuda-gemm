@@ -13,7 +13,7 @@ std::vector<KernelInfo> registered_kernels() {
        "Placeholder for a future per-thread tile kernel. Currently uses baseline math.",
        launch_thread_tiled_skeleton},
       {"shared_tiled_skeleton",
-       "Placeholder for a future shared-memory tiled kernel. Currently uses baseline math.",
+       "Learning kernel: load each block's A rows and B columns into shared memory without K-tiling.",
        launch_shared_tiled_skeleton},
   };
 }

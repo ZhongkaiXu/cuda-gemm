@@ -1,48 +1,127 @@
 #include "gemm/kernels.cuh"
 
 #include <stdexcept>
+#include <string>
 
 namespace gemm {
 namespace {
 
-// TODO: Replace this simple baseline with a block-tiled shared-memory kernel.
-// The file is intentionally boring for now; the optimization work belongs here.
-__global__ void shared_tiled_skeleton_kernel(GemmProblem problem,
-                                             const float* __restrict__ a,
-                                             const float* __restrict__ b,
-                                             float* __restrict__ c) {
-  const int row = blockIdx.y * blockDim.y + threadIdx.y;
-  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    constexpr int kBlockRows = 8;
+    constexpr int kBlockCols = 8;
 
-  if (row >= problem.m || col >= problem.n) {
-    return;
-  }
+    // 学习版 shared memory kernel：不做 K 维度 tile。
+    //
+    // 每个 block 负责 C 的一个 row/col 矩形区域：
+    //   rows = [block_row_begin, block_row_end)
+    //   cols = [block_col_begin, block_col_end)
+    //
+    // block 内所有线程协作把这些 row 对应的整段 A(row, 0:K)，以及这些 col
+    // 对应的整段 B(0:K, col) 搬到 shared memory，然后每个线程再从 shared memory
+    // 里计算自己的 C(row, col)。
+    //
+    // 注意：这不是高性能 GEMM 写法，因为 shared memory 用量会随着 K 线性增长：
+    //   (block_rows * K + K * block_cols) * sizeof(float)
+    // 真正高性能版本后续会沿 K 维度做 tile，这里故意先不做，方便理解 shared memory。
+    __global__ void shared_tiled_skeleton_kernel(GemmProblem problem,
+        const float* __restrict__ a,
+        const float* __restrict__ b,
+        float* __restrict__ c)
+    {
+        extern __shared__ float shared[];
 
-  float acc = 0.0f;
-  for (int kk = 0; kk < problem.k; ++kk) {
-    acc += a[row * problem.k + kk] * b[kk * problem.n + col];
-  }
+        const int block_row_begin = blockIdx.y * blockDim.y;
+        const int block_col_begin = blockIdx.x * blockDim.x;
+        const int block_row_limit = block_row_begin + static_cast<int>(blockDim.y);
+        const int block_col_limit = block_col_begin + static_cast<int>(blockDim.x);
+        const int block_row_end = block_row_limit < problem.m ? block_row_limit : problem.m;
+        const int block_col_end = block_col_limit < problem.n ? block_col_limit : problem.n;
+        const int active_rows = block_row_end - block_row_begin;
+        const int active_cols = block_col_end - block_col_begin;
 
-  const int offset = row * problem.n + col;
-  c[offset] = problem.alpha * acc + problem.beta * c[offset];
-}
+        float* shared_a = shared;
+        float* shared_b = shared_a + active_rows * problem.k;
 
-}  // namespace
+        const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+        const int threads_per_block = blockDim.x * blockDim.y;
+
+        // 1. block 内线程协作加载当前 block 负责的 A 行。
+        // shared_a 的形状是 active_rows x K，row-major。
+        // tid是blk内部线程编号，从0开始；idx是当前线程负责的元素编号，范围是[0, active_rows * K)，每个线程负责若干个元素。
+        for (int idx = tid; idx < active_rows * problem.k; idx += threads_per_block) {
+            const int local_row = idx / problem.k;
+            const int kk = idx % problem.k;
+            const int global_row = block_row_begin + local_row;
+            shared_a[local_row * problem.k + kk] = a[global_row * problem.k + kk];
+        }
+
+        // 2. block 内线程协作加载当前 block 负责的 B 列。
+        // shared_b 的形状是 K x active_cols，row-major。
+        for (int idx = tid; idx < problem.k * active_cols; idx += threads_per_block) {
+            const int kk = idx / active_cols;
+            const int local_col = idx % active_cols;
+            const int global_col = block_col_begin + local_col;
+            shared_b[kk * active_cols + local_col] = b[kk * problem.n + global_col];
+        }
+
+        __syncthreads();
+
+        const int local_row = threadIdx.y;
+        const int local_col = threadIdx.x;
+        const int row = block_row_begin + local_row;
+        const int col = block_col_begin + local_col;
+
+        if (local_row >= active_rows || local_col >= active_cols) {
+            return;
+        }
+
+        float acc = 0.0f;
+        for (int kk = 0; kk < problem.k; ++kk) {
+            acc += shared_a[local_row * problem.k + kk] * shared_b[kk * active_cols + local_col];
+        }
+
+        const int offset = row * problem.n + col;
+        c[offset] = problem.alpha * acc + problem.beta * c[offset];
+    }
+
+} // namespace
 
 void launch_shared_tiled_skeleton(const GemmProblem& problem,
-                                  const float* a,
-                                  const float* b,
-                                  float* c,
-                                  cudaStream_t stream) {
-  if (problem.m <= 0 || problem.n <= 0 || problem.k <= 0) {
-    throw std::invalid_argument("GEMM dimensions must be positive");
-  }
+    const float* a,
+    const float* b,
+    float* c,
+    cudaStream_t stream)
+{
+    if (problem.m <= 0 || problem.n <= 0 || problem.k <= 0) {
+        throw std::invalid_argument("GEMM dimensions must be positive");
+    }
 
-  const dim3 block(16, 16);
-  const dim3 grid((problem.n + block.x - 1) / block.x,
-                  (problem.m + block.y - 1) / block.y);
-  shared_tiled_skeleton_kernel<<<grid, block, 0, stream>>>(problem, a, b, c);
-  CUDA_CHECK(cudaGetLastError());
+    const dim3 block(kBlockCols, kBlockRows);
+    const dim3 grid((problem.n + block.x - 1) / block.x,
+        (problem.m + block.y - 1) / block.y);
+
+    const std::size_t shared_bytes = (static_cast<std::size_t>(block.y) * problem.k + static_cast<std::size_t>(problem.k) * block.x) * sizeof(float);
+
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+
+    int max_shared_bytes = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&max_shared_bytes,
+        cudaDevAttrMaxSharedMemoryPerBlockOptin,
+        device));
+
+    if (shared_bytes > static_cast<std::size_t>(max_shared_bytes)) {
+        throw std::invalid_argument(
+            "shared_tiled_skeleton requires " + std::to_string(shared_bytes) + " bytes of shared memory, but this GPU allows only " + std::to_string(max_shared_bytes) + " bytes per block. This learning kernel does not tile K; use a smaller "
+                                                                                                                                                                         "K or implement K-tiling next.");
+    }
+
+    CUDA_CHECK(cudaFuncSetAttribute(
+        shared_tiled_skeleton_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(shared_bytes)));
+
+    shared_tiled_skeleton_kernel<<<grid, block, shared_bytes, stream>>>(problem, a,
+        b, c);
+    CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace gemm
+} // namespace gemm

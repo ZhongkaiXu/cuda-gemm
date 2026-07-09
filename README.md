@@ -17,7 +17,7 @@
 │   └── kernels/
 │       ├── naive.cu            # 未优化 baseline
 │       ├── thread_tiled.cu     # 多线程/每线程 tile 优化预留位置
-│       └── shared_tiled.cu     # shared memory tile 优化预留位置
+│       └── shared_tiled.cu     # no-tile shared memory 学习版
 └── tests/
     └── gemm_correctness.cpp    # 小尺寸正确性测试
 ```
@@ -26,7 +26,7 @@
 
 1. `naive`: 每个 CUDA thread 计算一个 C 矩阵元素，作为正确性和 profiling baseline。
 2. `thread_tiled_skeleton`: 后续用于实现每个 thread 计算多个元素、提升数据复用的版本。
-3. `shared_tiled_skeleton`: 后续用于实现 block-level tiling，把 A/B tile 缓存在 shared memory 中。
+3. `shared_tiled_skeleton`: shared memory 学习版。当前不做 K 维度 tile，只把每个 block 负责的 A 行和 B 列直接加载到 shared memory。
 4. 可继续追加 `vectorized_load`、`warp_tiled`、`double_buffer`、`tensor_core` 等版本，每完成一个阶段就在 benchmark 中留下可复现实验结果。
 
 ## 构建
@@ -88,6 +88,8 @@ ctest --test-dir build --output-on-failure
 M=2048 N=2048 K=2048 ITERS=10 ./scripts/run_benchmark.sh
 KERNEL=shared_tiled_skeleton ./scripts/run_benchmark.sh
 ```
+
+注意：`shared_tiled_skeleton` 是为了学习 shared memory 的 no-tile 版本，会把每个 block 负责的 A 行和 B 列整段加载到 shared memory。它的 shared memory 用量随 K 增长，K 太大时可能会超过单个 block 的 shared memory 上限。真正高性能实现后续需要沿 K 维度做 tiling。
 
 列出当前自定义 kernel：
 
