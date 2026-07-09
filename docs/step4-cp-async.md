@@ -128,7 +128,7 @@ KERNEL=shared_thread_tiled_cp_async ./scripts/run_benchmark.sh
 
 预期上，`cp.async` 版本应该比同步 double buffer 更有机会提升；但实际收益取决于当前 kernel 是否真的受 global memory latency 限制，以及 compute current tile 的时间是否足够覆盖 next tile 的 copy。
 
-## 实测结果
+## 实测结果：2x2 thread tile
 
 在 `1024 x 1024 x 1024` 方阵上测试：
 
@@ -161,4 +161,42 @@ vs shared_thread_tiled_double_buffer: 9646.51 -> 9899.23 GFLOPS，约 +2.62%
 - 仍然保留了 `__syncthreads()`，同步开销没有明显减少。
 - `cp.async` 指令本身和 fallback/地址判断也会增加一些指令开销。
 
-结论：这个版本证明了 `cp.async` 路线能跑通，但在当前 FP32 CUDA core kernel 上收益有限。下一步如果继续走手写 CUDA core，可以研究更深 pipeline、warp-level tiling 和减少同步；如果目标是继续冲性能，更值得进入 Tensor Core / WMMA 路线。
+这个结果说明：`cp.async` 路线能跑通，但当每个线程仍然只计算 `2x2` 输出时，current tile 的计算量可能不够大，难以充分覆盖 next tile 的 async copy。
+
+## 实测结果：cp.async + 4x4 thread tile
+
+随后只修改 `shared_thread_tiled_cp_async`：保持 block 覆盖 `32x32` 输出不变，把每个线程负责的输出从 `2x2` 增加到 `4x4`。
+
+```text
+C output block: 32 x 32
+thread tile: 4 x 4
+threads per block: 8 x 8 = 64
+K tile: 32
+```
+
+新的测试结果：
+
+```text
+backend,kernel,m,n,k,avg_ms,gflops,max_abs_err,max_rel_err
+cublas,cublasSgemm,1024,1024,1024,0.114432,18766.5,0,0
+custom,naive,1024,1024,1024,0.978278,2195.17,0.000102997,3.59416e-05
+custom,thread_tiled_skeleton,1024,1024,1024,0.978125,2195.51,0.000102997,3.59416e-05
+custom,shared_tiled_skeleton,1024,1024,1024,5.35245,401.215,0.000102997,3.59416e-05
+custom,shared_k_tiled,1024,1024,1024,0.749261,2866.14,0.000102997,3.59416e-05
+custom,shared_thread_tiled,1024,1024,1024,0.243558,8817.12,0.000102997,3.59416e-05
+custom,shared_thread_tiled_double_buffer,1024,1024,1024,0.22016,9754.2,0.000102997,3.59416e-05
+custom,shared_thread_tiled_cp_async,1024,1024,1024,0.210944,10180.3,0.000102997,3.59416e-05
+```
+
+这次 `shared_thread_tiled_cp_async` 达到 `10180.3 GFLOPS`，第一次突破 `10000 GFLOPS`。
+
+和当前对照版本相比：
+
+```text
+vs shared_thread_tiled:               8817.12 -> 10180.3 GFLOPS，约 +15.46%
+vs shared_thread_tiled_double_buffer: 9754.2  -> 10180.3 GFLOPS，约 +4.37%
+```
+
+这个结果验证了一个重要观察：`cp.async` 需要足够的 current tile 计算量，才更可能把 next tile 的 copy latency 藏起来。之前 `2x2` 时计算量太少，async copy 和普通 load 差别不明显；改成 `4x4` 后，每个线程维护 16 个 accumulator，current tile 计算更重，pipeline 更容易发挥作用。
+
+当然，`4x4` 也会增加寄存器压力、减少 block 内线程数和 warp 数，所以它不是无条件更好。当前结果说明：在这个 `32x32 output block + Ktile=32 + cp.async double buffer` 组合下，`4x4` 是有效的。
