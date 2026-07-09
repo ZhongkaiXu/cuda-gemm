@@ -6,11 +6,36 @@
 namespace gemm {
 namespace {
 
+    // no-tile shared memory 学习版使用的 CUDA block 形状。
+    // 这个版本每个线程仍然只计算 1 个 C 元素，所以 block 覆盖 8x8 个输出。
     constexpr int kBlockRows = 8;
     constexpr int kBlockCols = 8;
-    constexpr int kTileM = 16;
-    constexpr int kTileN = 16;
+
+    // shared_k_tiled 使用的 CUDA block 形状。
+    // 在 shared_k_tiled 中，每个线程计算 1 个 C 元素，因此 blockDim.y/x
+    // 同时也是这个 block 覆盖的 C 输出行数/列数。
+    constexpr int kSharedKBlockRows = 16;
+    constexpr int kSharedKBlockCols = 16;
+
+    // shared_thread_tiled 覆盖的 C 输出块大小。
+    // 注意这里不是 CUDA blockDim；thread tiling 后，一个线程会计算多个输出元素，
+    // 所以 C 输出块大小和线程块大小不再相等。
+    constexpr int kOutputBlockRows = 16;
+    constexpr int kOutputBlockCols = 16;
+
+    // K 方向 tile 大小。每一轮 k0 只处理 K 维度上的 kTileK 个元素。
     constexpr int kTileK = 16;
+
+    // 每个线程负责的小 C 输出块大小。
+    // kThreadTileM 表示每个线程负责多少行 C，kThreadTileN 表示每个线程负责多少列 C。
+    // 当前每个线程计算 2x2 = 4 个 C 元素。
+    constexpr int kThreadTileM = 2;
+    constexpr int kThreadTileN = 2;
+
+    // shared_thread_tiled 使用的 CUDA block 形状。
+    // 例如输出块是 16x16，每个线程算 2x2，那么只需要 8x8 个线程。
+    constexpr int kThreadBlockRows = kOutputBlockRows / kThreadTileM;
+    constexpr int kThreadBlockCols = kOutputBlockCols / kThreadTileN;
 
     // 学习版 shared memory kernel：不做 K 维度 tile。
     //
@@ -88,24 +113,34 @@ namespace {
 
     // 基础 K-tiled shared memory GEMM。
     //
-    // 每个 block 负责 C 的一个 16x16 tile。这里沿 K 维度分段：
-    //   A tile: 16 x 16
-    //   B tile: 16 x 16
+    // 每个 block 负责 C 的一个 16x16 输出块。这里真正被 tile 的是 K 维度：
+    //   A shared chunk: 16 rows x 16 K
+    //   B shared chunk: 16 K x 16 cols
     //
-    // 每轮只把一个小 tile 搬进 shared memory，计算一段 partial sum，
+    // 每轮只沿 K 方向搬一个小切片进 shared memory，计算一段 partial sum，
     // 然后进入下一个 K tile。这个版本仍是教学版：每个线程只算一个 C 元素。
+    //
+    // 重要前提：这个教学版假设 blockDim.x == blockDim.y == kTileK。
+    // 这样 A chunk 和 B chunk 都刚好是 16x16，block 也刚好有 16x16 个线程，
+    // 所以每个线程可以简单地加载 1 个 A 元素和 1 个 B 元素。
+    // 如果以后修改 blockDim 或 kTileK，需要改成 shared_thread_tiled_kernel 里那种
+    // tid 循环分配的 cooperative loading，否则会漏加载或越界。
     __global__ void shared_k_tiled_kernel(GemmProblem problem,
         const float* __restrict__ a,
         const float* __restrict__ b,
         float* __restrict__ c)
     {
-        __shared__ float shared_a[kTileM][kTileK];
-        __shared__ float shared_b[kTileK][kTileN];
+        extern __shared__ float shared[];
+
+        float* shared_a = shared;
+        float* shared_b = shared_a + blockDim.y * kTileK;
 
         const int local_row = threadIdx.y;
         const int local_col = threadIdx.x;
-        const int row = blockIdx.y * kTileM + local_row;
-        const int col = blockIdx.x * kTileN + local_col;
+
+        // global row/col 是当前线程负责的 C 元素在全局矩阵中的位置。
+        const int row = blockIdx.y * blockDim.y + local_row;
+        const int col = blockIdx.x * blockDim.x + local_col;
 
         float acc = 0.0f;
 
@@ -114,21 +149,21 @@ namespace {
             const int b_row = k0 + local_row;
 
             if (row < problem.m && a_col < problem.k) {
-                shared_a[local_row][local_col] = a[row * problem.k + a_col];
+                shared_a[local_row * kTileK + local_col] = a[row * problem.k + a_col];
             } else {
-                shared_a[local_row][local_col] = 0.0f;
+                shared_a[local_row * kTileK + local_col] = 0.0f;
             }
 
             if (b_row < problem.k && col < problem.n) {
-                shared_b[local_row][local_col] = b[b_row * problem.n + col];
+                shared_b[local_row * blockDim.x + local_col] = b[b_row * problem.n + col];
             } else {
-                shared_b[local_row][local_col] = 0.0f;
+                shared_b[local_row * blockDim.x + local_col] = 0.0f;
             }
 
             __syncthreads();
 
             for (int kk = 0; kk < kTileK; ++kk) {
-                acc += shared_a[local_row][kk] * shared_b[kk][local_col];
+                acc += shared_a[local_row * kTileK + kk] * shared_b[kk * blockDim.x + local_col];
             }
 
             // 等所有线程都用完当前 shared tile，再进入下一轮覆盖 shared memory。
@@ -138,6 +173,119 @@ namespace {
         if (row < problem.m && col < problem.n) {
             const int offset = row * problem.n + col;
             c[offset] = problem.alpha * acc + problem.beta * c[offset];
+        }
+    }
+
+    // 基础 thread/register tiled GEMM。
+    //
+    // 这个 kernel 站在 shared_k_tiled 的基础上继续优化：
+    //   C output block: 16 x 16
+    //   K tile:       16
+    //   thread block: 8 x 8
+    //   每个 thread:  2 x 2 个 C 元素
+    //
+    // shared_k_tiled 是每个线程只算一个 C 元素，这里每个线程维护 4 个
+    // accumulator，让从 shared memory 读出来的 A/B 数据在寄存器里复用。
+    __global__ void shared_thread_tiled_kernel(GemmProblem problem,
+        const float* __restrict__ a,
+        const float* __restrict__ b,
+        float* __restrict__ c)
+    {
+        // 共享内存里存放 A 的 16 rows x 16 K 切片，以及 B 的 16 K x 16 cols 切片。
+        // ktile还是16，blk是8x8，所以每个线程负责2x2个C元素，blk覆盖的C输出块是16x16。
+        __shared__ float shared_a[kOutputBlockRows][kTileK];
+        __shared__ float shared_b[kTileK][kOutputBlockCols];
+
+        const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+        const int threads_per_block = blockDim.x * blockDim.y;
+
+        // 当前blk负责的C输出的起始行/列（全局）
+        const int block_row = blockIdx.y * kOutputBlockRows;
+        const int block_col = blockIdx.x * kOutputBlockCols;
+
+        // 当前线程负责的C输出的起始行/列（全局，2*2的左上角位置）
+        const int row0 = block_row + threadIdx.y * kThreadTileM;
+        const int col0 = block_col + threadIdx.x * kThreadTileN;
+
+        float acc00 = 0.0f;
+        float acc01 = 0.0f;
+        float acc10 = 0.0f;
+        float acc11 = 0.0f;
+
+        for (int k0 = 0; k0 < problem.k; k0 += kTileK) {
+            // 64 个线程协作加载 A 的 16 rows x 16 K 切片。
+            for (int idx = tid; idx < kOutputBlockRows * kTileK; idx += threads_per_block) {
+                // 每轮加载threads per blk个
+                // idx：1d坐标
+                // local：转为2d，这个blk相关的A的块的行号和K号
+                // global：转为global，A的全局行号和K号
+                const int local_row = idx / kTileK;
+                const int local_k = idx % kTileK;
+                const int global_row = block_row + local_row;
+                const int global_k = k0 + local_k;
+
+                if (global_row < problem.m && global_k < problem.k) {
+                    shared_a[local_row][local_k] = a[global_row * problem.k + global_k];
+                } else {
+                    shared_a[local_row][local_k] = 0.0f;
+                }
+            }
+
+            // 64 个线程协作加载 B 的 16 K x 16 cols 切片。
+            for (int idx = tid; idx < kTileK * kOutputBlockCols; idx += threads_per_block) {
+                const int local_k = idx / kOutputBlockCols;
+                const int local_col = idx % kOutputBlockCols;
+                const int global_k = k0 + local_k;
+                const int global_col = block_col + local_col;
+
+                if (global_k < problem.k && global_col < problem.n) {
+                    shared_b[local_k][local_col] = b[global_k * problem.n + global_col];
+                } else {
+                    shared_b[local_k][local_col] = 0.0f;
+                }
+            }
+
+            __syncthreads();
+
+            // 当前线程负责的 2x2 个 C 元素在 shared memory 中的局部行/列号（左上角）
+            const int local_row0 = threadIdx.y * kThreadTileM;
+            const int local_row1 = local_row0 + 1;
+            const int local_col0 = threadIdx.x * kThreadTileN;
+            const int local_col1 = local_col0 + 1;
+
+            for (int kk = 0; kk < kTileK; ++kk) {
+                const float a0 = shared_a[local_row0][kk];
+                const float a1 = shared_a[local_row1][kk];
+                const float b0 = shared_b[kk][local_col0];
+                const float b1 = shared_b[kk][local_col1];
+
+                acc00 += a0 * b0;
+                acc01 += a0 * b1;
+                acc10 += a1 * b0;
+                acc11 += a1 * b1;
+            }
+
+            __syncthreads();
+        }
+
+        const int row1 = row0 + 1;
+        const int col1 = col0 + 1;
+
+        if (row0 < problem.m && col0 < problem.n) {
+            const int offset = row0 * problem.n + col0;
+            c[offset] = problem.alpha * acc00 + problem.beta * c[offset];
+        }
+        if (row0 < problem.m && col1 < problem.n) {
+            const int offset = row0 * problem.n + col1;
+            c[offset] = problem.alpha * acc01 + problem.beta * c[offset];
+        }
+        if (row1 < problem.m && col0 < problem.n) {
+            const int offset = row1 * problem.n + col0;
+            c[offset] = problem.alpha * acc10 + problem.beta * c[offset];
+        }
+        if (row1 < problem.m && col1 < problem.n) {
+            const int offset = row1 * problem.n + col1;
+            c[offset] = problem.alpha * acc11 + problem.beta * c[offset];
         }
     }
 
@@ -192,10 +340,36 @@ void launch_shared_k_tiled(const GemmProblem& problem,
         throw std::invalid_argument("GEMM dimensions must be positive");
     }
 
-    const dim3 block(kTileN, kTileM);
-    const dim3 grid((problem.n + kTileN - 1) / kTileN,
-        (problem.m + kTileM - 1) / kTileM);
-    shared_k_tiled_kernel<<<grid, block, 0, stream>>>(problem, a, b, c);
+    const dim3 block(kSharedKBlockCols, kSharedKBlockRows);
+    if (block.x != kTileK || block.y != kTileK) {
+        throw std::invalid_argument(
+            "shared_k_tiled assumes blockDim.x == blockDim.y == kTileK. "
+            "Update the cooperative loading code before changing block size or kTileK.");
+    }
+
+    const dim3 grid((problem.n + block.x - 1) / block.x,
+        (problem.m + block.y - 1) / block.y);
+
+    const std::size_t shared_bytes = (static_cast<std::size_t>(block.y) * kTileK + static_cast<std::size_t>(kTileK) * block.x) * sizeof(float);
+
+    shared_k_tiled_kernel<<<grid, block, shared_bytes, stream>>>(problem, a, b, c);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_shared_thread_tiled(const GemmProblem& problem,
+    const float* a,
+    const float* b,
+    float* c,
+    cudaStream_t stream)
+{
+    if (problem.m <= 0 || problem.n <= 0 || problem.k <= 0) {
+        throw std::invalid_argument("GEMM dimensions must be positive");
+    }
+
+    const dim3 block(kThreadBlockCols, kThreadBlockRows);
+    const dim3 grid((problem.n + kOutputBlockCols - 1) / kOutputBlockCols,
+        (problem.m + kOutputBlockRows - 1) / kOutputBlockRows);
+    shared_thread_tiled_kernel<<<grid, block, 0, stream>>>(problem, a, b, c);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -116,14 +116,42 @@ naive / shared
 
 ## 加入 K Tile 后的结果
 
-后面加了一个基础 K-tiled shared memory 版本：`shared_k_tiled`。这个版本每个 block 计算一个 `16x16` 的 C tile，并且沿 K 维度分阶段加载：
+后面加了一个基础 K-tiled shared memory 版本：`shared_k_tiled`。这个版本每个 block 计算一个 `16x16` 的 C 输出块，并且沿 K 维度分阶段加载：
 
 ```text
 A tile: 16 x 16
 B tile: 16 x 16
 ```
 
-它不再一次性把完整的 A 行和 B 列搬进 shared memory，而是每轮只搬一个小 tile，算完这一段 partial sum 后再进入下一个 K tile。
+它不再一次性把完整的 A 行和 B 列搬进 shared memory，而是每轮只沿 K 方向搬一个小切片，算完这一段 partial sum 后再进入下一个 K tile。
+
+当前这个教学版有一个重要前提：
+
+```text
+blockDim.x == blockDim.y == kTileK == 16
+```
+
+在这个前提下，每轮需要加载：
+
+```text
+A chunk: blockDim.y x kTileK = 16 x 16 = 256 elements
+B chunk: kTileK x blockDim.x = 16 x 16 = 256 elements
+```
+
+而一个 block 正好也是：
+
+```text
+blockDim.y x blockDim.x = 16 x 16 = 256 threads
+```
+
+所以代码可以简单写成：
+
+```text
+thread(y, x) loads A[block_row + y, k0 + x]
+thread(y, x) loads B[k0 + y, block_col + x]
+```
+
+也就是每个线程每轮加载 1 个 A 元素和 1 个 B 元素。这个写法依赖上面的尺寸关系。如果以后修改 block 大小或者 `kTileK`，就不能继续假设每个线程刚好加载一个元素，需要改成用线性 `tid` 循环分配加载任务。
 
 在 RTX 3090 上测试 `M=N=K=1024`，结果如下：
 
@@ -146,6 +174,6 @@ shared_k_tiled vs no-tile shared:
 5.44481 / 0.657254 ~= 8.28x
 ```
 
-这个结果说明：shared memory 的收益要和合理的 tiling 绑定起来。no-tile shared memory 虽然减少了单个线程承担的 global memory 加载量，但 shared memory 占用和同步开销太大，性能反而变差。加入 K tile 后，每轮 shared memory 用量变小，block 更容易驻留，A/B tile 也能被 block 内线程复用，所以性能相对 naive 有明显提升。
+这个结果说明：shared memory 的收益要和合理的 K 方向 tiling 绑定起来。no-tile shared memory 虽然减少了单个线程承担的 global memory 加载量，但 shared memory 占用和同步开销太大，性能反而变差。加入 K tile 后，每轮 shared memory 用量变小，block 更容易驻留，A/B 的 K 切片也能被 block 内线程复用，所以性能相对 naive 有明显提升。
 
-结论：shared memory 本身不是自动加速器。它真正发挥作用的方式是：把 global memory 中会被重复使用的数据，按 tile 搬进 shared memory，让 block 内线程在较小的 shared memory 工作集上复用数据。当前 `shared_k_tiled` 已经完成了这个阶段的基本验证。
+结论：shared memory 本身不是自动加速器。它真正发挥作用的方式是：把 global memory 中会被重复使用的数据，按 K 方向切片搬进 shared memory，让 block 内线程在较小的 shared memory 工作集上复用数据。当前 `shared_k_tiled` 已经完成了这个阶段的基本验证。
