@@ -299,13 +299,6 @@ namespace {
 #endif
     }
 
-    __device__ __forceinline__ void cp_async_wait_keep_one_group()
-    {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        asm volatile("cp.async.wait_group 1;\n" ::);
-#endif
-    }
-
     __device__ __forceinline__ void load_thread_tile_to_shared_cp_async(GemmProblem problem,
         const float* __restrict__ a,
         const float* __restrict__ b,
@@ -573,21 +566,18 @@ namespace {
         store_thread_tile(problem, c, row0, col0, acc);
     }
 
-    // cp.async 3-stage pipeline 版本。
+    // cp.async double-buffer 版本。
     //
-    // 先预取 tile0/tile1，然后每轮在计算 tile i 时发起 tile i+2 的
-    // global->shared 搬运。这样 shared memory 中最多有 3 个 stage：
-    //   - 当前正在计算的 tile
-    //   - 下一轮马上要计算的 tile
-    //   - 正在异步搬运的 future tile
+    // 和同步 double-buffer 的结构相同，都是两份 shared memory 做 ping-pong。
+    // 区别是 next tile 的 global->shared 搬运使用 cp.async 发起，然后当前线程
+    // 继续计算 current tile，最后 wait/sync 确保 next tile 可用。
     __global__ void shared_thread_tiled_cp_async_kernel(GemmProblem problem,
         const float* __restrict__ a,
         const float* __restrict__ b,
         float* __restrict__ c)
     {
-        constexpr int kPipelineStages = 3;
-        __shared__ __align__(16) float shared_a[kPipelineStages][kOutputBlockRows][kThreadTileK];
-        __shared__ __align__(16) float shared_b[kPipelineStages][kThreadTileK][kOutputBlockCols];
+        __shared__ __align__(16) float shared_a[2][kOutputBlockRows][kThreadTileK];
+        __shared__ __align__(16) float shared_b[2][kThreadTileK][kOutputBlockCols];
 
         const int tid = threadIdx.y * blockDim.x + threadIdx.x;
         const int threads_per_block = blockDim.x * blockDim.y;
@@ -602,47 +592,33 @@ namespace {
 
         float acc[kCpAsyncThreadTileM][kCpAsyncThreadTileN] = {};
 
-        const int tile_count = (problem.k + kThreadTileK - 1) / kThreadTileK;
-        const int prologue_tiles = tile_count < 2 ? tile_count : 2;
-
-        for (int tile = 0; tile < prologue_tiles; ++tile) {
-            const int stage = tile % kPipelineStages;
-            load_thread_tile_to_shared_cp_async(problem, a, b, shared_a[stage],
-                shared_b[stage], tile * kThreadTileK, block_row, block_col, tid,
-                threads_per_block);
-        }
-
-        if (prologue_tiles > 1) {
-            cp_async_wait_keep_one_group();
-        } else {
-            cp_async_wait_all();
-        }
+        int current_buffer = 0;
+        load_thread_tile_to_shared_cp_async(problem, a, b, shared_a[current_buffer],
+            shared_b[current_buffer], 0, block_row, block_col, tid,
+            threads_per_block);
+        cp_async_wait_all();
         __syncthreads();
 
-        for (int tile = 0; tile < tile_count; ++tile) {
-            const int current_stage = tile % kPipelineStages;
-            const int future_tile = tile + 2;
-            const bool has_future_tile = future_tile < tile_count;
+        for (int k0 = 0; k0 < problem.k; k0 += kThreadTileK) {
+            const int next_k0 = k0 + kThreadTileK;
+            const int next_buffer = current_buffer ^ 1;
+            const bool has_next_tile = next_k0 < problem.k;
 
-            if (has_future_tile) {
-                const int future_stage = future_tile % kPipelineStages;
+            if (has_next_tile) {
                 load_thread_tile_to_shared_cp_async(problem, a, b,
-                    shared_a[future_stage], shared_b[future_stage],
-                    future_tile * kThreadTileK,
+                    shared_a[next_buffer], shared_b[next_buffer], next_k0,
                     block_row, block_col, tid, threads_per_block);
             }
 
-            accumulate_cp_async_thread_tile(shared_a[current_stage],
-                shared_b[current_stage], local_row0, local_col0, acc);
+            accumulate_cp_async_thread_tile(shared_a[current_buffer],
+                shared_b[current_buffer], local_row0, local_col0, acc);
 
-            if (tile + 1 < tile_count) {
-                if (has_future_tile) {
-                    cp_async_wait_keep_one_group();
-                } else {
-                    cp_async_wait_all();
-                }
+            if (has_next_tile) {
+                cp_async_wait_all();
                 __syncthreads();
             }
+
+            current_buffer = next_buffer;
         }
 
         store_cp_async_thread_tile(problem, c, row0, col0, acc);
