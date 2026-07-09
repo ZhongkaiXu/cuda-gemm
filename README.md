@@ -115,6 +115,17 @@ cublas,cublasSgemm,1024,1024,1024,...
 custom,naive,1024,1024,1024,...
 ```
 
+## Profiling
+
+使用 Nsight Compute CLI 查看当前 kernel 瓶颈：
+
+```bash
+./scripts/profile_ncu.sh
+PROFILE_LEVEL=detail ./scripts/profile_ncu.sh
+```
+
+默认 profile `shared_thread_tiled` 的一次 kernel launch，结果保存到 `results/profiles/`。更多指标说明见 [docs/profiling.md](docs/profiling.md)。
+
 ## Triton 对比
 
 `scripts/triton_bench.py` 是可选脚手架，用于之后加入 Triton GEMM 实现或接入已有 Triton matmul。当前脚本只保留 benchmark 入口和输出格式，不包含高性能 Triton GEMM kernel。默认会跑 `torch.matmul` 作为 Python 侧参考；当你补好 Triton kernel 后，可以使用 `--backend triton`。
