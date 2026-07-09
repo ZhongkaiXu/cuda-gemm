@@ -185,6 +185,49 @@ shared_b[local_k][local_col]
 
 结论：这个阶段先不做 shared memory padding。下一步更值得看的方向是 global memory cooperative loading 是否足够合并，以及能不能用更明确的 vectorized load 或 load pattern 重排来减少 global memory 指令数量。
 
+## Float4 cooperative loading
+
+padding 退步后，下一步改的是 global memory 到 shared memory 的搬运方式。当前 `shared_thread_tiled` 每轮要加载：
+
+```text
+A tile: 32 x 32 = 1024 floats
+B tile: 32 x 32 = 1024 floats
+```
+
+原来的写法是按元素标量加载。虽然所有线程协作加载，但从代码层面看，每个 float 都是一条独立的 scalar load/store。
+
+现在尝试用 `float4` 做 vectorized load：
+
+```text
+每个线程加载 1 个 float4 = 4 个连续 float
+```
+
+对于 A，矩阵是 row-major，`A[row][k]` 沿 K 方向连续，所以 A 的 vectorized load 按同一行上的连续 4 个 K 元素加载：
+
+```text
+A[global_row, global_k : global_k + 4)
+```
+
+对于 B，矩阵也是 row-major，`B[k][col]` 沿 col 方向连续，所以 B 的 vectorized load 按同一 K 行上的连续 4 个 col 元素加载：
+
+```text
+B[global_k, global_col : global_col + 4)
+```
+
+这样在 `32 x 32` tile 下：
+
+```text
+A: 1024 floats = 256 float4
+B: 1024 floats = 256 float4
+threads per block = 256
+```
+
+所以在完整的 `1024 x 1024 x 1024` benchmark 里，理想情况下每个线程每轮刚好搬 1 个 A 的 `float4` 和 1 个 B 的 `float4`。
+
+代码里仍然保留了边界 fallback：如果遇到矩阵边界，或者地址不是 16-byte 对齐，就退回 4 次 scalar load，并且越界位置填 0。这样 correctness 里的非整除尺寸仍然可以跑。
+
+这个实验主要观察 global memory 指令数量和 load efficiency 是否改善。如果性能提升，说明 cooperative loading 的标量搬运开销确实比较明显；如果没有提升，可能说明编译器/硬件已经把原来的访问合并得不错，或者瓶颈已经转移到 shared memory 读取、寄存器/occupancy、指令调度等位置。
+
 ## 4x4 尝试
 
 也尝试过把每个线程负责的输出扩大到 `4x4`，并保持 block 覆盖 `32x32` 输出块：

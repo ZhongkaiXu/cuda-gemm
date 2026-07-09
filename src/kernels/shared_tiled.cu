@@ -216,36 +216,61 @@ namespace {
 
         for (int k0 = 0; k0 < problem.k; k0 += kThreadTileK) {
             // 256 个线程协作加载 A 的 32 rows x 32 K 切片。
-            // A 切片一共 1024 个元素，所以平均每个线程加载 4 个 A 元素。
-            for (int idx = tid; idx < kOutputBlockRows * kThreadTileK; idx += threads_per_block) {
-                // 每轮加载threads per blk个
-                // idx：1d坐标
-                // local：转为2d，这个blk相关的A的块的行号和K号
-                // global：转为global，A的全局行号和K号
-                const int local_row = idx / kThreadTileK;
-                const int local_k = idx % kThreadTileK;
+            // A 在 row-major 下沿 K 方向连续，所以每个线程优先用一个 float4
+            // 加载同一行上连续 4 个 K 元素。边界或非 16B 对齐时退回标量加载。
+            constexpr int kVecWidth = 4;
+            constexpr int kAVectorsPerRow = kThreadTileK / kVecWidth;
+            for (int vec_idx = tid; vec_idx < kOutputBlockRows * kAVectorsPerRow; vec_idx += threads_per_block) {
+                const int local_row = vec_idx / kAVectorsPerRow;
+                const int local_k = (vec_idx % kAVectorsPerRow) * kVecWidth;
                 const int global_row = block_row + local_row;
                 const int global_k = k0 + local_k;
+                const int global_offset = global_row * problem.k + global_k;
 
-                if (global_row < problem.m && global_k < problem.k) {
-                    shared_a[local_row][local_k] = a[global_row * problem.k + global_k];
+                if (global_row < problem.m && global_k + kVecWidth - 1 < problem.k && global_offset % kVecWidth == 0) {
+                    const float4 value = *reinterpret_cast<const float4*>(&a[global_offset]);
+                    shared_a[local_row][local_k + 0] = value.x;
+                    shared_a[local_row][local_k + 1] = value.y;
+                    shared_a[local_row][local_k + 2] = value.z;
+                    shared_a[local_row][local_k + 3] = value.w;
                 } else {
-                    shared_a[local_row][local_k] = 0.0f;
+                    for (int lane = 0; lane < kVecWidth; ++lane) {
+                        const int global_k_lane = global_k + lane;
+                        if (global_row < problem.m && global_k_lane < problem.k) {
+                            shared_a[local_row][local_k + lane] = a[global_row * problem.k + global_k_lane];
+                        } else {
+                            shared_a[local_row][local_k + lane] = 0.0f;
+                        }
+                    }
                 }
             }
 
             // 256 个线程协作加载 B 的 32 K x 32 cols 切片。
-            // B 切片一共 1024 个元素，所以平均每个线程加载 4 个 B 元素。
-            for (int idx = tid; idx < kThreadTileK * kOutputBlockCols; idx += threads_per_block) {
-                const int local_k = idx / kOutputBlockCols;
-                const int local_col = idx % kOutputBlockCols;
+            // B 在 row-major 下沿 col 方向连续，所以每个线程优先用一个 float4
+            // 加载同一 K 行上连续 4 个列元素。边界或非 16B 对齐时退回标量加载。
+            constexpr int kBVectorsPerRow = kOutputBlockCols / kVecWidth;
+            for (int vec_idx = tid; vec_idx < kThreadTileK * kBVectorsPerRow; vec_idx += threads_per_block) {
+                const int local_k = vec_idx / kBVectorsPerRow;
+                const int local_col = (vec_idx % kBVectorsPerRow) * kVecWidth;
                 const int global_k = k0 + local_k;
                 const int global_col = block_col + local_col;
+                const int global_offset = global_k * problem.n + global_col;
 
-                if (global_k < problem.k && global_col < problem.n) {
-                    shared_b[local_k][local_col] = b[global_k * problem.n + global_col];
+                if (global_k < problem.k && global_col + kVecWidth - 1 < problem.n && global_offset % kVecWidth == 0) {
+                    const float4 value = *reinterpret_cast<const float4*>(&b[global_offset]);
+                    shared_b[local_k][local_col + 0] = value.x;
+                    shared_b[local_k][local_col + 1] = value.y;
+                    shared_b[local_k][local_col + 2] = value.z;
+                    shared_b[local_k][local_col + 3] = value.w;
                 } else {
-                    shared_b[local_k][local_col] = 0.0f;
+                    for (int lane = 0; lane < kVecWidth; ++lane) {
+                        const int global_col_lane = global_col + lane;
+                        if (global_k < problem.k && global_col_lane < problem.n) {
+                            shared_b[local_k][local_col + lane] = b[global_k * problem.n + global_col_lane];
+                        } else {
+                            shared_b[local_k][local_col + lane] = 0.0f;
+                        }
+                    }
                 }
             }
 
