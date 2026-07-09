@@ -152,6 +152,35 @@ custom,shared_thread_tiled,1024,1024,1024,0.315443,6807.83,0.000102997,3.59416e-
 
 但这个提升不代表 K tile 可以一直无脑变大。继续增大 K tile 会增加每轮 cooperative loading 的工作量、shared memory 占用和 shared memory 访问跨度。后续如果继续试 `Ktile=64`，应该作为单独实验记录，而不是直接认为越大越好。
 
+## Shared memory padding
+
+在 `Ktile=32` 后，`shared_thread_tiled` 里的 shared memory 逻辑形状是：
+
+```text
+shared_a: 32 rows x 32 K
+shared_b: 32 K x 32 cols
+```
+
+因为第二维刚好是 `32`，也就是 row stride 是 32 个 float。shared memory bank 也是按地址分布的，这种 32 stride 的布局在某些访问模式下容易让同一个 warp 的多个线程访问到相同 bank，从而产生 bank conflict。
+
+所以这里先做一个很小的实验：逻辑 tile 不变，但物理 shared memory 的第二维加 1 个 padding：
+
+```cpp
+__shared__ float shared_a[32][32 + 1];
+__shared__ float shared_b[32][32 + 1];
+```
+
+代码里访问仍然是：
+
+```cpp
+shared_a[local_row][local_k]
+shared_b[local_k][local_col]
+```
+
+也就是说，计算逻辑、global memory 加载数量、每个 block 覆盖的输出范围都没有变化。变化的只是 shared memory 中相邻两行的起始地址错开了 1 个 float，让 stride 从 32 变成 33。
+
+这个实验要观察的是：如果性能提升，说明之前 shared memory 访问里确实可能存在比较明显的 bank conflict；如果性能没有提升，下一步就更应该看 global memory cooperative loading、向量化加载或者更大的 block shape。
+
 ## 4x4 尝试
 
 也尝试过把每个线程负责的输出扩大到 `4x4`，并保持 block 覆盖 `32x32` 输出块：

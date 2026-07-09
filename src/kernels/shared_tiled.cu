@@ -31,6 +31,12 @@ namespace {
     // 当前实验把 K tile 从 16 扩到 32，观察减少同步轮数后的性能变化。
     constexpr int kThreadTileK = 32;
 
+    // shared_thread_tiled 的 shared memory padding。
+    // Ktile 和输出列数都是 32 时，shared memory 的行 stride 也是 32，
+    // 某些访问模式容易让同一个 warp 的线程落到相同 bank 上。
+    // 给第二维加 1，把 stride 从 32 改成 33，用来观察 bank conflict 是否缓解。
+    constexpr int kSharedPadding = 1;
+
     // 每个线程负责的小 C 输出块大小。
     // kThreadTileM 表示每个线程负责多少行 C，kThreadTileN 表示每个线程负责多少列 C。
     // 当前每个线程计算 2x2 = 4 个 C 元素。
@@ -196,10 +202,11 @@ namespace {
         const float* __restrict__ b,
         float* __restrict__ c)
     {
-        // 共享内存里存放 A 的 32 rows x 32 K 切片，以及 B 的 32 K x 32 cols 切片。
+        // 共享内存里逻辑上存放 A 的 32 rows x 32 K 切片，以及 B 的 32 K x 32 cols 切片。
+        // 物理上第二维多加 1 个 padding，让 row stride 从 32 变成 33，尝试缓解 bank conflict。
         // ktile是32，blk是16x16，所以每个线程负责2x2个C元素，blk覆盖的C输出块是32x32。
-        __shared__ float shared_a[kOutputBlockRows][kThreadTileK];
-        __shared__ float shared_b[kThreadTileK][kOutputBlockCols];
+        __shared__ float shared_a[kOutputBlockRows][kThreadTileK + kSharedPadding];
+        __shared__ float shared_b[kThreadTileK][kOutputBlockCols + kSharedPadding];
 
         const int tid = threadIdx.y * blockDim.x + threadIdx.x;
         const int threads_per_block = blockDim.x * blockDim.y;
