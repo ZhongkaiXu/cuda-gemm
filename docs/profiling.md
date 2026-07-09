@@ -178,6 +178,7 @@ Block Limit Warps
 KERNEL=shared_k_tiled ./scripts/profile_ncu.sh
 KERNEL=shared_thread_tiled ./scripts/profile_ncu.sh
 KERNEL=shared_thread_tiled_double_buffer ./scripts/profile_ncu.sh
+KERNEL=shared_thread_tiled_cp_async ./scripts/profile_ncu.sh
 ```
 
 如果 `shared_thread_tiled` 的 `Stall Long Scoreboard` 高，就继续优化 global load。

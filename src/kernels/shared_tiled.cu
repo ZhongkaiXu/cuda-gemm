@@ -250,6 +250,108 @@ namespace {
         }
     }
 
+    __device__ __forceinline__ unsigned shared_ptr_to_uint(const void* ptr)
+    {
+        unsigned addr = 0;
+#if defined(__CUDA_ARCH__)
+        asm volatile(
+            "{ .reg .u64 shared_addr; cvta.to.shared.u64 shared_addr, %1; cvt.u32.u64 %0, shared_addr; }\n"
+            : "=r"(addr)
+            : "l"(ptr));
+#endif
+        return addr;
+    }
+
+    __device__ __forceinline__ void cp_async_copy_16b(void* shared_dst,
+        const void* global_src)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        const unsigned shared_addr = shared_ptr_to_uint(shared_dst);
+        asm volatile(
+            "cp.async.cg.shared.global [%0], [%1], 16;\n"
+            :
+            : "r"(shared_addr), "l"(global_src));
+#else
+        const float4 value = *reinterpret_cast<const float4*>(global_src);
+        *reinterpret_cast<float4*>(shared_dst) = value;
+#endif
+    }
+
+    __device__ __forceinline__ void cp_async_commit_group()
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        asm volatile("cp.async.commit_group;\n" ::);
+#endif
+    }
+
+    __device__ __forceinline__ void cp_async_wait_all()
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        asm volatile("cp.async.wait_group 0;\n" ::);
+#endif
+    }
+
+    __device__ __forceinline__ void load_thread_tile_to_shared_cp_async(GemmProblem problem,
+        const float* __restrict__ a,
+        const float* __restrict__ b,
+        float shared_a[kOutputBlockRows][kThreadTileK],
+        float shared_b[kThreadTileK][kOutputBlockCols],
+        int k0,
+        int block_row,
+        int block_col,
+        int tid,
+        int threads_per_block)
+    {
+        // cp.async 每次搬 16B，也就是 4 个连续 float。
+        // A 沿 K 方向连续，B 沿 col 方向连续；边界和非 16B 对齐时退回标量写 shared。
+        constexpr int kVecWidth = 4;
+        constexpr int kAVectorsPerRow = kThreadTileK / kVecWidth;
+        for (int vec_idx = tid; vec_idx < kOutputBlockRows * kAVectorsPerRow; vec_idx += threads_per_block) {
+            const int local_row = vec_idx / kAVectorsPerRow;
+            const int local_k = (vec_idx % kAVectorsPerRow) * kVecWidth;
+            const int global_row = block_row + local_row;
+            const int global_k = k0 + local_k;
+            const int global_offset = global_row * problem.k + global_k;
+
+            if (global_row < problem.m && global_k + kVecWidth - 1 < problem.k && global_offset % kVecWidth == 0) {
+                cp_async_copy_16b(&shared_a[local_row][local_k], &a[global_offset]);
+            } else {
+                for (int lane = 0; lane < kVecWidth; ++lane) {
+                    const int global_k_lane = global_k + lane;
+                    if (global_row < problem.m && global_k_lane < problem.k) {
+                        shared_a[local_row][local_k + lane] = a[global_row * problem.k + global_k_lane];
+                    } else {
+                        shared_a[local_row][local_k + lane] = 0.0f;
+                    }
+                }
+            }
+        }
+
+        constexpr int kBVectorsPerRow = kOutputBlockCols / kVecWidth;
+        for (int vec_idx = tid; vec_idx < kThreadTileK * kBVectorsPerRow; vec_idx += threads_per_block) {
+            const int local_k = vec_idx / kBVectorsPerRow;
+            const int local_col = (vec_idx % kBVectorsPerRow) * kVecWidth;
+            const int global_k = k0 + local_k;
+            const int global_col = block_col + local_col;
+            const int global_offset = global_k * problem.n + global_col;
+
+            if (global_k < problem.k && global_col + kVecWidth - 1 < problem.n && global_offset % kVecWidth == 0) {
+                cp_async_copy_16b(&shared_b[local_k][local_col], &b[global_offset]);
+            } else {
+                for (int lane = 0; lane < kVecWidth; ++lane) {
+                    const int global_col_lane = global_col + lane;
+                    if (global_k < problem.k && global_col_lane < problem.n) {
+                        shared_b[local_k][local_col + lane] = b[global_k * problem.n + global_col_lane];
+                    } else {
+                        shared_b[local_k][local_col + lane] = 0.0f;
+                    }
+                }
+            }
+        }
+
+        cp_async_commit_group();
+    }
+
     __device__ __forceinline__ void accumulate_thread_tile(
         const float shared_a[kOutputBlockRows][kThreadTileK],
         const float shared_b[kThreadTileK][kOutputBlockCols],
@@ -409,6 +511,64 @@ namespace {
         store_thread_tile(problem, c, row0, col0, acc);
     }
 
+    // cp.async double-buffer 版本。
+    //
+    // 和同步 double-buffer 的结构相同，都是两份 shared memory 做 ping-pong。
+    // 区别是 next tile 的 global->shared 搬运使用 cp.async 发起，然后当前线程
+    // 继续计算 current tile，最后 wait/sync 确保 next tile 可用。
+    __global__ void shared_thread_tiled_cp_async_kernel(GemmProblem problem,
+        const float* __restrict__ a,
+        const float* __restrict__ b,
+        float* __restrict__ c)
+    {
+        __shared__ __align__(16) float shared_a[2][kOutputBlockRows][kThreadTileK];
+        __shared__ __align__(16) float shared_b[2][kThreadTileK][kOutputBlockCols];
+
+        const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+        const int threads_per_block = blockDim.x * blockDim.y;
+
+        const int block_row = blockIdx.y * kOutputBlockRows;
+        const int block_col = blockIdx.x * kOutputBlockCols;
+
+        const int row0 = block_row + threadIdx.y * kThreadTileM;
+        const int col0 = block_col + threadIdx.x * kThreadTileN;
+        const int local_row0 = threadIdx.y * kThreadTileM;
+        const int local_col0 = threadIdx.x * kThreadTileN;
+
+        float acc[kThreadTileM][kThreadTileN] = {};
+
+        int current_buffer = 0;
+        load_thread_tile_to_shared_cp_async(problem, a, b, shared_a[current_buffer],
+            shared_b[current_buffer], 0, block_row, block_col, tid,
+            threads_per_block);
+        cp_async_wait_all();
+        __syncthreads();
+
+        for (int k0 = 0; k0 < problem.k; k0 += kThreadTileK) {
+            const int next_k0 = k0 + kThreadTileK;
+            const int next_buffer = current_buffer ^ 1;
+            const bool has_next_tile = next_k0 < problem.k;
+
+            if (has_next_tile) {
+                load_thread_tile_to_shared_cp_async(problem, a, b,
+                    shared_a[next_buffer], shared_b[next_buffer], next_k0,
+                    block_row, block_col, tid, threads_per_block);
+            }
+
+            accumulate_thread_tile(shared_a[current_buffer],
+                shared_b[current_buffer], local_row0, local_col0, acc);
+
+            if (has_next_tile) {
+                cp_async_wait_all();
+                __syncthreads();
+            }
+
+            current_buffer = next_buffer;
+        }
+
+        store_thread_tile(problem, c, row0, col0, acc);
+    }
+
 } // namespace
 
 void launch_shared_tiled_skeleton(const GemmProblem& problem,
@@ -507,6 +667,23 @@ void launch_shared_thread_tiled_double_buffer(const GemmProblem& problem,
     const dim3 grid((problem.n + kOutputBlockCols - 1) / kOutputBlockCols,
         (problem.m + kOutputBlockRows - 1) / kOutputBlockRows);
     shared_thread_tiled_double_buffer_kernel<<<grid, block, 0, stream>>>(problem, a, b, c);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_shared_thread_tiled_cp_async(const GemmProblem& problem,
+    const float* a,
+    const float* b,
+    float* c,
+    cudaStream_t stream)
+{
+    if (problem.m <= 0 || problem.n <= 0 || problem.k <= 0) {
+        throw std::invalid_argument("GEMM dimensions must be positive");
+    }
+
+    const dim3 block(kThreadBlockCols, kThreadBlockRows);
+    const dim3 grid((problem.n + kOutputBlockCols - 1) / kOutputBlockCols,
+        (problem.m + kOutputBlockRows - 1) / kOutputBlockRows);
+    shared_thread_tiled_cp_async_kernel<<<grid, block, 0, stream>>>(problem, a, b, c);
     CUDA_CHECK(cudaGetLastError());
 }
 
