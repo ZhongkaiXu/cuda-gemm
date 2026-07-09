@@ -21,6 +21,9 @@ std::vector<KernelInfo> registered_kernels() {
       {"shared_thread_tiled",
        "Shared-memory GEMM with 2x2 per-thread register tile, K tile 32, over a 32x32 output block.",
        launch_shared_thread_tiled},
+      {"shared_thread_tiled_double_buffer",
+       "Synchronous double-buffer learning version of shared_thread_tiled.",
+       launch_shared_thread_tiled_double_buffer},
   };
 }
 

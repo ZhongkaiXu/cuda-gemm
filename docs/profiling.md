@@ -45,6 +45,48 @@ results/profiles/
 
 可以用 Nsight Compute GUI 打开 `.ncu-rep` 文件。
 
+## ERR_NVGPUCTRPERM
+
+如果看到：
+
+```text
+ERR_NVGPUCTRPERM - The user does not have permission to access NVIDIA GPU Performance Counters
+```
+
+说明 Nsight Compute 没有权限读取 GPU performance counters。这不是 kernel 写错，也不是 benchmark 结果异常，而是机器或容器的权限设置限制了 profiling。
+
+注意：在容器里显示 `root` 不代表一定有权限。很多云服务器或租用 GPU 环境会把容器 root 的 `CAP_SYS_ADMIN` 去掉，或者在宿主机 driver 侧禁止非管理员访问 counters。
+
+先检查当前容器是否有 `CAP_SYS_ADMIN`：
+
+```bash
+capsh --print | grep cap_sys_admin
+```
+
+如果输出里没有 `cap_sys_admin`，容器内通常没法自己修，需要宿主机启动容器时加：
+
+```bash
+--cap-add=SYS_ADMIN
+```
+
+或者让服务商在宿主机上开放 NVIDIA GPU performance counters。
+
+如果你能控制宿主机，可以按 NVIDIA 官方说明处理。新驱动可以用 NVIDIA capabilities 方式开放 profiler capability；旧方式是配置：
+
+```text
+options nvidia NVreg_RestrictProfilingToAdminUsers=0
+```
+
+放到 `/etc/modprobe.d/*.conf` 后重启，或重新加载 NVIDIA kernel module。重新加载 module 会影响正在使用 GPU 的进程，所以租来的机器上不要随便直接操作，优先问服务商或确认自己控制宿主机。
+
+遇到这个错误时，ncu 输出里的 benchmark 时间不要用来判断 kernel 性能，因为 profiler 已经失败且运行环境带有额外开销。应该继续用：
+
+```bash
+KERNEL=shared_thread_tiled ./scripts/run_benchmark.sh
+```
+
+作为性能对比，直到 performance counters 权限打开后再看 ncu 指标。
+
 ## 为什么只 profile 一个 launch
 
 benchmark 程序里会先跑 cuBLAS，再跑自定义 kernel。profile 脚本用：
@@ -133,8 +175,9 @@ Block Limit Warps
 现在主要比较这几版：
 
 ```bash
-KERNEL=shared_k_tiled KERNEL_REGEX=shared_k_tiled_kernel ./scripts/profile_ncu.sh
-KERNEL=shared_thread_tiled KERNEL_REGEX=shared_thread_tiled_kernel ./scripts/profile_ncu.sh
+KERNEL=shared_k_tiled ./scripts/profile_ncu.sh
+KERNEL=shared_thread_tiled ./scripts/profile_ncu.sh
+KERNEL=shared_thread_tiled_double_buffer ./scripts/profile_ncu.sh
 ```
 
 如果 `shared_thread_tiled` 的 `Stall Long Scoreboard` 高，就继续优化 global load。
@@ -144,4 +187,3 @@ KERNEL=shared_thread_tiled KERNEL_REGEX=shared_thread_tiled_kernel ./scripts/pro
 如果 `Registers Per Thread` 已经明显偏高，就不要急着把每个线程的 tile 从 `2x2` 放大。
 
 如果 global memory 指标已经不高，但 SM 利用率仍然不理想，下一步可能要进入 warp-level tiling 或更明确的 instruction scheduling。
-

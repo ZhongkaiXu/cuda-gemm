@@ -8,7 +8,7 @@ CUDA_ARCH="${CUDA_ARCH:-86}"
 JOBS="${JOBS:-$(nproc)}"
 
 KERNEL="${KERNEL:-shared_thread_tiled}"
-KERNEL_REGEX="${KERNEL_REGEX:-shared_thread_tiled_kernel}"
+KERNEL_REGEX="${KERNEL_REGEX:-"${KERNEL}_kernel"}"
 M="${M:-1024}"
 N="${N:-1024}"
 K="${K:-1024}"
@@ -68,4 +68,3 @@ ncu \
     --warmup 0 \
     --iters 1 \
     --no-verify
-

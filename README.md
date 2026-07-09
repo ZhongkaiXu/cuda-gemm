@@ -11,6 +11,9 @@
 │   ├── host_utils.hpp          # CPU reference、误差统计、GFLOPS 工具
 │   └── kernels.cuh             # 自定义 kernel launcher 声明
 ├── scripts/
+│   ├── run_benchmark.sh        # 一键构建并运行 benchmark
+│   ├── run_correctness.sh      # 一键构建并运行正确性测试
+│   ├── profile_ncu.sh          # Nsight Compute profiling 辅助脚本
 │   └── triton_bench.py         # 可选 Triton benchmark 脚手架
 ├── src/
 │   ├── gemm_registry.cpp       # 自定义 kernel 注册表
@@ -29,7 +32,8 @@
 3. `shared_tiled_skeleton`: shared memory 学习版。当前不做 K 维度 tile，只把每个 block 负责的 A 行和 B 列直接加载到 shared memory。
 4. `shared_k_tiled`: 基础 K 维度 tiled shared memory 版本，每个 block 计算一个 `16x16` C 输出块。
 5. `shared_thread_tiled`: 在 K-tiled shared memory 基础上，每个 block 覆盖 `32x32` 输出，每个 thread 计算 `2x2` 个 C 元素，当前实验使用 `Ktile=32`。
-6. 可继续追加 `vectorized_load`、`warp_tiled`、`double_buffer`、`tensor_core` 等版本，每完成一个阶段就在 benchmark 中留下可复现实验结果。
+6. `shared_thread_tiled_double_buffer`: 同步 double-buffer 学习版，为后续 `cp.async` 做结构准备。
+7. 可继续追加 `cp_async`、`warp_tiled`、`tensor_core` 等版本，每完成一个阶段就在 benchmark 中留下可复现实验结果。
 
 ## 构建
 
@@ -91,6 +95,7 @@ M=2048 N=2048 K=2048 ITERS=10 ./scripts/run_benchmark.sh
 KERNEL=shared_tiled_skeleton ./scripts/run_benchmark.sh
 KERNEL=shared_k_tiled ./scripts/run_benchmark.sh
 KERNEL=shared_thread_tiled ./scripts/run_benchmark.sh
+KERNEL=shared_thread_tiled_double_buffer ./scripts/run_benchmark.sh
 ```
 
 注意：`shared_tiled_skeleton` 是为了学习 shared memory 的 no-tile 版本，会把每个 block 负责的 A 行和 B 列整段加载到 shared memory。它的 shared memory 用量随 K 增长，K 太大时可能会超过单个 block 的 shared memory 上限。真正高性能实现后续需要沿 K 维度做 tiling。

@@ -181,6 +181,122 @@ namespace {
         }
     }
 
+    __device__ __forceinline__ void load_thread_tile_to_shared(GemmProblem problem,
+        const float* __restrict__ a,
+        const float* __restrict__ b,
+        float shared_a[kOutputBlockRows][kThreadTileK],
+        float shared_b[kThreadTileK][kOutputBlockCols],
+        int k0,
+        int block_row,
+        int block_col,
+        int tid,
+        int threads_per_block)
+    {
+        // A 在 row-major 下沿 K 方向连续，所以每个线程优先用一个 float4
+        // 加载同一行上连续 4 个 K 元素。边界或非 16B 对齐时退回标量加载。
+        constexpr int kVecWidth = 4;
+        constexpr int kAVectorsPerRow = kThreadTileK / kVecWidth;
+        for (int vec_idx = tid; vec_idx < kOutputBlockRows * kAVectorsPerRow; vec_idx += threads_per_block) {
+            const int local_row = vec_idx / kAVectorsPerRow;
+            const int local_k = (vec_idx % kAVectorsPerRow) * kVecWidth;
+            const int global_row = block_row + local_row;
+            const int global_k = k0 + local_k;
+            const int global_offset = global_row * problem.k + global_k;
+
+            if (global_row < problem.m && global_k + kVecWidth - 1 < problem.k && global_offset % kVecWidth == 0) {
+                const float4 value = *reinterpret_cast<const float4*>(&a[global_offset]);
+                shared_a[local_row][local_k + 0] = value.x;
+                shared_a[local_row][local_k + 1] = value.y;
+                shared_a[local_row][local_k + 2] = value.z;
+                shared_a[local_row][local_k + 3] = value.w;
+            } else {
+                for (int lane = 0; lane < kVecWidth; ++lane) {
+                    const int global_k_lane = global_k + lane;
+                    if (global_row < problem.m && global_k_lane < problem.k) {
+                        shared_a[local_row][local_k + lane] = a[global_row * problem.k + global_k_lane];
+                    } else {
+                        shared_a[local_row][local_k + lane] = 0.0f;
+                    }
+                }
+            }
+        }
+
+        // B 在 row-major 下沿 col 方向连续，所以每个线程优先用一个 float4
+        // 加载同一 K 行上连续 4 个列元素。边界或非 16B 对齐时退回标量加载。
+        constexpr int kBVectorsPerRow = kOutputBlockCols / kVecWidth;
+        for (int vec_idx = tid; vec_idx < kThreadTileK * kBVectorsPerRow; vec_idx += threads_per_block) {
+            const int local_k = vec_idx / kBVectorsPerRow;
+            const int local_col = (vec_idx % kBVectorsPerRow) * kVecWidth;
+            const int global_k = k0 + local_k;
+            const int global_col = block_col + local_col;
+            const int global_offset = global_k * problem.n + global_col;
+
+            if (global_k < problem.k && global_col + kVecWidth - 1 < problem.n && global_offset % kVecWidth == 0) {
+                const float4 value = *reinterpret_cast<const float4*>(&b[global_offset]);
+                shared_b[local_k][local_col + 0] = value.x;
+                shared_b[local_k][local_col + 1] = value.y;
+                shared_b[local_k][local_col + 2] = value.z;
+                shared_b[local_k][local_col + 3] = value.w;
+            } else {
+                for (int lane = 0; lane < kVecWidth; ++lane) {
+                    const int global_col_lane = global_col + lane;
+                    if (global_k < problem.k && global_col_lane < problem.n) {
+                        shared_b[local_k][local_col + lane] = b[global_k * problem.n + global_col_lane];
+                    } else {
+                        shared_b[local_k][local_col + lane] = 0.0f;
+                    }
+                }
+            }
+        }
+    }
+
+    __device__ __forceinline__ void accumulate_thread_tile(
+        const float shared_a[kOutputBlockRows][kThreadTileK],
+        const float shared_b[kThreadTileK][kOutputBlockCols],
+        int local_row0,
+        int local_col0,
+        float acc[kThreadTileM][kThreadTileN])
+    {
+        for (int kk = 0; kk < kThreadTileK; ++kk) {
+            float a_frag[kThreadTileM];
+            float b_frag[kThreadTileN];
+
+            for (int tm = 0; tm < kThreadTileM; ++tm) {
+                a_frag[tm] = shared_a[local_row0 + tm][kk];
+            }
+            for (int tn = 0; tn < kThreadTileN; ++tn) {
+                b_frag[tn] = shared_b[kk][local_col0 + tn];
+            }
+
+            for (int tm = 0; tm < kThreadTileM; ++tm) {
+                for (int tn = 0; tn < kThreadTileN; ++tn) {
+                    acc[tm][tn] += a_frag[tm] * b_frag[tn];
+                }
+            }
+        }
+    }
+
+    __device__ __forceinline__ void store_thread_tile(GemmProblem problem,
+        float* __restrict__ c,
+        int row0,
+        int col0,
+        const float acc[kThreadTileM][kThreadTileN])
+    {
+        for (int tm = 0; tm < kThreadTileM; ++tm) {
+            const int row = row0 + tm;
+            if (row >= problem.m) {
+                continue;
+            }
+            for (int tn = 0; tn < kThreadTileN; ++tn) {
+                const int col = col0 + tn;
+                if (col < problem.n) {
+                    const int offset = row * problem.n + col;
+                    c[offset] = problem.alpha * acc[tm][tn] + problem.beta * c[offset];
+                }
+            }
+        }
+    }
+
     // 基础 thread/register tiled GEMM。
     //
     // 这个 kernel 站在 shared_k_tiled 的基础上继续优化：
@@ -215,64 +331,9 @@ namespace {
         float acc[kThreadTileM][kThreadTileN] = {};
 
         for (int k0 = 0; k0 < problem.k; k0 += kThreadTileK) {
-            // 256 个线程协作加载 A 的 32 rows x 32 K 切片。
-            // A 在 row-major 下沿 K 方向连续，所以每个线程优先用一个 float4
-            // 加载同一行上连续 4 个 K 元素。边界或非 16B 对齐时退回标量加载。
-            constexpr int kVecWidth = 4;
-            constexpr int kAVectorsPerRow = kThreadTileK / kVecWidth;
-            for (int vec_idx = tid; vec_idx < kOutputBlockRows * kAVectorsPerRow; vec_idx += threads_per_block) {
-                const int local_row = vec_idx / kAVectorsPerRow;
-                const int local_k = (vec_idx % kAVectorsPerRow) * kVecWidth;
-                const int global_row = block_row + local_row;
-                const int global_k = k0 + local_k;
-                const int global_offset = global_row * problem.k + global_k;
-
-                if (global_row < problem.m && global_k + kVecWidth - 1 < problem.k && global_offset % kVecWidth == 0) {
-                    const float4 value = *reinterpret_cast<const float4*>(&a[global_offset]);
-                    shared_a[local_row][local_k + 0] = value.x;
-                    shared_a[local_row][local_k + 1] = value.y;
-                    shared_a[local_row][local_k + 2] = value.z;
-                    shared_a[local_row][local_k + 3] = value.w;
-                } else {
-                    for (int lane = 0; lane < kVecWidth; ++lane) {
-                        const int global_k_lane = global_k + lane;
-                        if (global_row < problem.m && global_k_lane < problem.k) {
-                            shared_a[local_row][local_k + lane] = a[global_row * problem.k + global_k_lane];
-                        } else {
-                            shared_a[local_row][local_k + lane] = 0.0f;
-                        }
-                    }
-                }
-            }
-
-            // 256 个线程协作加载 B 的 32 K x 32 cols 切片。
-            // B 在 row-major 下沿 col 方向连续，所以每个线程优先用一个 float4
-            // 加载同一 K 行上连续 4 个列元素。边界或非 16B 对齐时退回标量加载。
-            constexpr int kBVectorsPerRow = kOutputBlockCols / kVecWidth;
-            for (int vec_idx = tid; vec_idx < kThreadTileK * kBVectorsPerRow; vec_idx += threads_per_block) {
-                const int local_k = vec_idx / kBVectorsPerRow;
-                const int local_col = (vec_idx % kBVectorsPerRow) * kVecWidth;
-                const int global_k = k0 + local_k;
-                const int global_col = block_col + local_col;
-                const int global_offset = global_k * problem.n + global_col;
-
-                if (global_k < problem.k && global_col + kVecWidth - 1 < problem.n && global_offset % kVecWidth == 0) {
-                    const float4 value = *reinterpret_cast<const float4*>(&b[global_offset]);
-                    shared_b[local_k][local_col + 0] = value.x;
-                    shared_b[local_k][local_col + 1] = value.y;
-                    shared_b[local_k][local_col + 2] = value.z;
-                    shared_b[local_k][local_col + 3] = value.w;
-                } else {
-                    for (int lane = 0; lane < kVecWidth; ++lane) {
-                        const int global_col_lane = global_col + lane;
-                        if (global_k < problem.k && global_col_lane < problem.n) {
-                            shared_b[local_k][local_col + lane] = b[global_k * problem.n + global_col_lane];
-                        } else {
-                            shared_b[local_k][local_col + lane] = 0.0f;
-                        }
-                    }
-                }
-            }
+            // 256 个线程协作加载 A/B 的 32x32 K tile 到 shared memory。
+            load_thread_tile_to_shared(problem, a, b, shared_a, shared_b, k0,
+                block_row, block_col, tid, threads_per_block);
 
             __syncthreads();
 
@@ -280,40 +341,72 @@ namespace {
             const int local_row0 = threadIdx.y * kThreadTileM;
             const int local_col0 = threadIdx.x * kThreadTileN;
 
-            for (int kk = 0; kk < kThreadTileK; ++kk) {
-                float a_frag[kThreadTileM];
-                float b_frag[kThreadTileN];
-
-                for (int tm = 0; tm < kThreadTileM; ++tm) {
-                    a_frag[tm] = shared_a[local_row0 + tm][kk];
-                }
-                for (int tn = 0; tn < kThreadTileN; ++tn) {
-                    b_frag[tn] = shared_b[kk][local_col0 + tn];
-                }
-
-                for (int tm = 0; tm < kThreadTileM; ++tm) {
-                    for (int tn = 0; tn < kThreadTileN; ++tn) {
-                        acc[tm][tn] += a_frag[tm] * b_frag[tn];
-                    }
-                }
-            }
+            accumulate_thread_tile(shared_a, shared_b, local_row0, local_col0, acc);
 
             __syncthreads();
         }
 
-        for (int tm = 0; tm < kThreadTileM; ++tm) {
-            const int row = row0 + tm;
-            if (row >= problem.m) {
-                continue;
+        store_thread_tile(problem, c, row0, col0, acc);
+    }
+
+    // 同步 double-buffer 学习版。
+    //
+    // 这个版本使用两份 shared memory：
+    //   shared_a[0/1], shared_b[0/1]
+    //
+    // 当前还没有使用 cp.async，所以 global->shared 的加载仍然是同步普通 load。
+    // 因此它主要用于理解 ping-pong buffer 结构，不一定比 shared_thread_tiled 更快。
+    // 下一步把“加载 next tile”替换成 cp.async 后，才有机会把加载和计算重叠起来。
+    __global__ void shared_thread_tiled_double_buffer_kernel(GemmProblem problem,
+        const float* __restrict__ a,
+        const float* __restrict__ b,
+        float* __restrict__ c)
+    {
+        __shared__ float shared_a[2][kOutputBlockRows][kThreadTileK];
+        __shared__ float shared_b[2][kThreadTileK][kOutputBlockCols];
+
+        const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+        const int threads_per_block = blockDim.x * blockDim.y;
+
+        const int block_row = blockIdx.y * kOutputBlockRows;
+        const int block_col = blockIdx.x * kOutputBlockCols;
+
+        const int row0 = block_row + threadIdx.y * kThreadTileM;
+        const int col0 = block_col + threadIdx.x * kThreadTileN;
+        const int local_row0 = threadIdx.y * kThreadTileM;
+        const int local_col0 = threadIdx.x * kThreadTileN;
+
+        float acc[kThreadTileM][kThreadTileN] = {};
+
+        int current_buffer = 0;
+        load_thread_tile_to_shared(problem, a, b, shared_a[current_buffer],
+            shared_b[current_buffer], 0, block_row, block_col, tid,
+            threads_per_block);
+        __syncthreads();
+
+        for (int k0 = 0; k0 < problem.k; k0 += kThreadTileK) {
+            const int next_k0 = k0 + kThreadTileK;
+            const int next_buffer = current_buffer ^ 1;
+
+            // 同步版 double buffer：先把下一轮 K tile 放进另一份 shared buffer。
+            // 这里还不能隐藏加载延迟；真正 overlap 要等 cp.async 版本。
+            if (next_k0 < problem.k) {
+                load_thread_tile_to_shared(problem, a, b, shared_a[next_buffer],
+                    shared_b[next_buffer], next_k0, block_row, block_col, tid,
+                    threads_per_block);
             }
-            for (int tn = 0; tn < kThreadTileN; ++tn) {
-                const int col = col0 + tn;
-                if (col < problem.n) {
-                    const int offset = row * problem.n + col;
-                    c[offset] = problem.alpha * acc[tm][tn] + problem.beta * c[offset];
-                }
-            }
+
+            __syncthreads();
+
+            accumulate_thread_tile(shared_a[current_buffer],
+                shared_b[current_buffer], local_row0, local_col0, acc);
+
+            // 确保所有线程都读完 current_buffer，再让下一轮复用它。
+            __syncthreads();
+            current_buffer = next_buffer;
         }
+
+        store_thread_tile(problem, c, row0, col0, acc);
     }
 
 } // namespace
@@ -397,6 +490,23 @@ void launch_shared_thread_tiled(const GemmProblem& problem,
     const dim3 grid((problem.n + kOutputBlockCols - 1) / kOutputBlockCols,
         (problem.m + kOutputBlockRows - 1) / kOutputBlockRows);
     shared_thread_tiled_kernel<<<grid, block, 0, stream>>>(problem, a, b, c);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_shared_thread_tiled_double_buffer(const GemmProblem& problem,
+    const float* a,
+    const float* b,
+    float* c,
+    cudaStream_t stream)
+{
+    if (problem.m <= 0 || problem.n <= 0 || problem.k <= 0) {
+        throw std::invalid_argument("GEMM dimensions must be positive");
+    }
+
+    const dim3 block(kThreadBlockCols, kThreadBlockRows);
+    const dim3 grid((problem.n + kOutputBlockCols - 1) / kOutputBlockCols,
+        (problem.m + kOutputBlockRows - 1) / kOutputBlockRows);
+    shared_thread_tiled_double_buffer_kernel<<<grid, block, 0, stream>>>(problem, a, b, c);
     CUDA_CHECK(cudaGetLastError());
 }
 
