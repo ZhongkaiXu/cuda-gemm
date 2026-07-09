@@ -114,4 +114,38 @@ naive / shared
 
 原因大概是：不做 K 维度 tile 时，每个 block 都要一次性把完整的 A 行和 B 列搬进 shared memory。虽然这减少了重复 global memory load，但 shared memory 占用太大，block 驻留数太少，同步和中转开销也比较明显，所以收益没有转化成实际性能。
 
-结论：shared memory 本身不是自动加速器。要真正发挥作用，下一步需要做 K 维度 tiling，每次只加载一小块 A/B tile 到 shared memory，再分阶段累加。
+## 加入 K Tile 后的结果
+
+后面加了一个基础 K-tiled shared memory 版本：`shared_k_tiled`。这个版本每个 block 计算一个 `16x16` 的 C tile，并且沿 K 维度分阶段加载：
+
+```text
+A tile: 16 x 16
+B tile: 16 x 16
+```
+
+它不再一次性把完整的 A 行和 B 列搬进 shared memory，而是每轮只搬一个小 tile，算完这一段 partial sum 后再进入下一个 K tile。
+
+在 RTX 3090 上测试 `M=N=K=1024`，结果如下：
+
+```text
+backend,kernel,m,n,k,avg_ms,gflops,max_abs_err,max_rel_err
+cublas,cublasSgemm,1024,1024,1024,0.115302,18624.8,0,0
+custom,naive,1024,1024,1024,0.991795,2165.25,0.000102997,3.59416e-05
+custom,thread_tiled_skeleton,1024,1024,1024,0.991846,2165.14,0.000102997,3.59416e-05
+custom,shared_tiled_skeleton,1024,1024,1024,5.44481,394.409,0.000102997,3.59416e-05
+custom,shared_k_tiled,1024,1024,1024,0.657254,3267.36,0.000102997,3.59416e-05
+```
+
+可以看到：
+
+```text
+shared_k_tiled vs naive:
+0.991795 / 0.657254 ~= 1.51x
+
+shared_k_tiled vs no-tile shared:
+5.44481 / 0.657254 ~= 8.28x
+```
+
+这个结果说明：shared memory 的收益要和合理的 tiling 绑定起来。no-tile shared memory 虽然减少了单个线程承担的 global memory 加载量，但 shared memory 占用和同步开销太大，性能反而变差。加入 K tile 后，每轮 shared memory 用量变小，block 更容易驻留，A/B tile 也能被 block 内线程复用，所以性能相对 naive 有明显提升。
+
+结论：shared memory 本身不是自动加速器。它真正发挥作用的方式是：把 global memory 中会被重复使用的数据，按 tile 搬进 shared memory，让 block 内线程在较小的 shared memory 工作集上复用数据。当前 `shared_k_tiled` 已经完成了这个阶段的基本验证。
