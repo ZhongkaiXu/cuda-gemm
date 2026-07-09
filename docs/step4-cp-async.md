@@ -128,3 +128,37 @@ KERNEL=shared_thread_tiled_cp_async ./scripts/run_benchmark.sh
 
 预期上，`cp.async` 版本应该比同步 double buffer 更有机会提升；但实际收益取决于当前 kernel 是否真的受 global memory latency 限制，以及 compute current tile 的时间是否足够覆盖 next tile 的 copy。
 
+## 实测结果
+
+在 `1024 x 1024 x 1024` 方阵上测试：
+
+```text
+backend,kernel,m,n,k,avg_ms,gflops,max_abs_err,max_rel_err
+cublas,cublasSgemm,1024,1024,1024,0.114739,18716.2,0,0
+custom,naive,1024,1024,1024,0.978739,2194.13,0.000102997,3.59416e-05
+custom,thread_tiled_skeleton,1024,1024,1024,0.978688,2194.25,0.000102997,3.59416e-05
+custom,shared_tiled_skeleton,1024,1024,1024,5.33458,402.559,0.000102997,3.59416e-05
+custom,shared_k_tiled,1024,1024,1024,0.634573,3384.14,0.000102997,3.59416e-05
+custom,shared_thread_tiled,1024,1024,1024,0.217344,9880.57,0.000102997,3.59416e-05
+custom,shared_thread_tiled_double_buffer,1024,1024,1024,0.222618,9646.51,0.000102997,3.59416e-05
+custom,shared_thread_tiled_cp_async,1024,1024,1024,0.216934,9899.23,0.000102997,3.59416e-05
+```
+
+这次 `shared_thread_tiled_cp_async` 达到 `9899.23 GFLOPS`。
+
+和几个版本对比：
+
+```text
+vs shared_thread_tiled:               9880.57 -> 9899.23 GFLOPS，约 +0.19%
+vs shared_thread_tiled_double_buffer: 9646.51 -> 9899.23 GFLOPS，约 +2.62%
+```
+
+这个提升很小，说明当前基础 `cp.async` pipeline 没有带来明显收益。可能原因：
+
+- 当前 kernel 可能已经不是明显的 global-memory-latency bound。
+- 每个 K tile 的计算量还不够大，难以充分覆盖 next tile 的 copy。
+- 当前实现只有很基础的一层 async group，pipeline 还比较浅。
+- 仍然保留了 `__syncthreads()`，同步开销没有明显减少。
+- `cp.async` 指令本身和 fallback/地址判断也会增加一些指令开销。
+
+结论：这个版本证明了 `cp.async` 路线能跑通，但在当前 FP32 CUDA core kernel 上收益有限。下一步如果继续走手写 CUDA core，可以研究更深 pipeline、warp-level tiling 和减少同步；如果目标是继续冲性能，更值得进入 Tensor Core / WMMA 路线。
