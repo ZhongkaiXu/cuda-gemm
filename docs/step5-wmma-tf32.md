@@ -290,3 +290,107 @@ reuse B / 32x16 warp tile: 0.276838 ms,  7757.17 GFLOPS
 
 因此当前应保留 `16x32` / 复用 A fragment 作为下一步优化基线，
 暂时不要沿 `32x16` / 复用 B fragment 方向继续推进。
+
+## K 方向 unroll 与 epilogue fast path
+
+在确认 `16x32` / 复用 A fragment 是当前最好 warp tile 方向后，继续沿两个小步实验推进：
+
+1. K 方向循环展开。
+2. `alpha=1, beta=0` benchmark 场景下的 direct global store epilogue。
+
+### K loop unroll
+
+WMMA TF32 的指令 tile 是 `m16n16k8`，所以 `K=1024` 时原始循环需要跑 `128`
+轮。每一轮都做：
+
+```text
+load A[16x8]
+load B0[8x16]
+load B1[8x16]
+convert to TF32
+acc0 += A * B0
+acc1 += A * B1
+```
+
+K 方向 unroll 不改变数学计算，也不改变 warp/block tile 形状，只是把多个连续
+`k0` tile 放进同一层循环里，减少短循环开销，并给编译器更多指令调度空间。
+
+先试 `kKUnroll=2`，性能有小幅提升：
+
+```text
+16x32 baseline: 0.165734 ms, 12957.4 GFLOPS
+K unroll = 2:   0.163686 ms, 13119.5 GFLOPS
+```
+
+继续试 `kKUnroll=4`，仍然提升：
+
+```text
+K unroll = 4:   0.159693 ms, 13447.6 GFLOPS
+```
+
+随后尝试 `kKUnroll=8`，实测不如 `4`。这说明当前 kernel 的 K-loop 展开有收益，
+但继续扩大 unroll 会遇到边际收益下降，可能来自代码体积、寄存器分配、指令调度或
+occupancy 的综合影响。因此当前保留 `kKUnroll=4` 作为默认配置。
+
+### Direct global store epilogue
+
+当前 benchmark 使用：
+
+```text
+alpha = 1.0
+beta  = 0.0
+```
+
+在这个特定场景下，WMMA accumulator 不需要先落到 shared memory 再做逐元素
+`alpha * acc + beta * C`。可以直接：
+
+```text
+store acc0 -> global C left  16x16 tile
+store acc1 -> global C right 16x16 tile
+```
+
+非默认 `alpha/beta` 仍然保留 shared memory epilogue，保证通用路径不变。
+
+direct store epilogue 后，最新 benchmark 结果为：
+
+```text
+K unroll = 4 + direct store epilogue: 0.144128 ms, 14899.8 GFLOPS
+```
+
+这已经接近 `15 TFLOPS`，说明 epilogue fast path 对当前 benchmark 仍有明确收益。
+这个优化是特定于 `alpha=1, beta=0` 的 fast path，不代表完整 GEMM epilogue
+已经优化完成，但可以作为当前 Tensor Core 学习线的性能上限探针。
+
+## 当前阶段小结
+
+截至今天，`wmma_tf32` 主线从最初的 direct global-load multi-warp 版本：
+
+```text
+one 16x16 tile per warp: 10114.1 GFLOPS
+```
+
+推进到：
+
+```text
+16x32 warp tile
+reuse A fragment
+K unroll = 4
+direct global store epilogue for alpha=1,beta=0
+```
+
+当前最新记录结果为 `14899.8 GFLOPS`，已经接近 `15 TFLOPS`。
+
+有效的方向：
+
+- 一个 warp 计算横向两个 `16x16` tile，复用 A fragment。
+- K loop 展开到 `4`。
+- benchmark fast path 下直接把 accumulator store 到 global C。
+
+暂时失败或不继续推进的方向：
+
+- 普通 `Ktile=8` shared staging。
+- 一个 warp 纵向两个 tile，复用 B fragment。
+- K loop unroll 到 `8`。
+
+下一阶段如果继续推进，优先考虑更结构性的 shared K-stage，例如 `K stage = 32`，
+而不是回到普通薄 K tile shared staging。
