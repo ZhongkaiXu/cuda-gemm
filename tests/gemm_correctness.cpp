@@ -7,6 +7,18 @@
 
 namespace {
 
+struct ErrorTolerance {
+  double abs = 1.0e-3;
+  double rel = 1.0e-4;
+};
+
+ErrorTolerance tolerance_for_kernel(const gemm::KernelInfo& kernel) {
+  if (kernel.name == "wmma_tf32") {
+    return {5.0e-2, 2.0e-2};
+  }
+  return {};
+}
+
 class DeviceBuffer {
  public:
   explicit DeviceBuffer(std::size_t count) : count_(count) {
@@ -67,7 +79,8 @@ void run_case(const gemm::GemmProblem& problem) {
 
     const double abs_err = gemm::max_abs_error(actual, expected);
     const double rel_err = gemm::max_relative_error(actual, expected);
-    if (abs_err > 1.0e-3 || rel_err > 1.0e-4) {
+    const ErrorTolerance tolerance = tolerance_for_kernel(kernel);
+    if (abs_err > tolerance.abs || rel_err > tolerance.rel) {
       throw std::runtime_error("Kernel " + kernel.name +
                                " failed correctness check. abs_err=" +
                                std::to_string(abs_err) +
@@ -83,6 +96,7 @@ int main() {
     const std::vector<gemm::GemmProblem> cases = {
         {1, 1, 1, 1.0f, 0.0f},
         {8, 8, 8, 1.0f, 0.0f},
+        {16, 16, 8, 1.0f, 0.0f},
         {31, 17, 23, 1.0f, 0.0f},
         {64, 65, 33, 0.75f, 0.25f},
     };

@@ -1,0 +1,179 @@
+#include "gemm/kernels.cuh"
+
+#include <mma.h>
+
+#include <stdexcept>
+
+namespace gemm {
+namespace {
+
+    // 这是 Tensor Core 路线的第一个学习版 kernel。
+    //
+    // 当前目标不是一上来追求极致性能，而是先跑通 WMMA/TF32 的最小闭环：
+    //   1. 一个 CUDA block 只放一个 warp，也就是 32 个线程。
+    //   2. 一个 warp 负责计算一个 16x16 的 C tile。
+    //   3. K 方向每次用一个 16x16x8 的 WMMA 指令 tile。
+    //
+    // 后续优化会逐步加入：
+    //   - 一个 block 多个 warp。
+    //   - shared memory staging。
+    //   - cp.async + Tensor Core pipeline。
+    constexpr int kWmmaTileM = 16;
+    constexpr int kWmmaTileN = 16;
+    constexpr int kWmmaTileK = 8;
+    constexpr int kWarpSize = 32;
+
+    // 边界 fallback：当 C tile 不完整，或者 K 不是 8 的倍数时，先用普通 FP32 标量
+    // 计算保证 correctness。这样这个学习版 kernel 可以直接接入现有 correctness 测试。
+    __device__ void compute_fallback_tile(GemmProblem problem,
+        const float* __restrict__ a,
+        const float* __restrict__ b,
+        float* __restrict__ c,
+        int row0,
+        int col0)
+    {
+        const int lane = threadIdx.x;
+
+        // 一个 16x16 tile 有 256 个 C 元素。当前 block 只有 32 个线程，
+        // 所以每个线程用 idx += 32 的方式负责多个输出元素。
+        for (int idx = lane; idx < kWmmaTileM * kWmmaTileN; idx += kWarpSize) {
+            const int local_row = idx / kWmmaTileN;
+            const int local_col = idx % kWmmaTileN;
+            const int row = row0 + local_row;
+            const int col = col0 + local_col;
+
+            if (row >= problem.m || col >= problem.n) {
+                continue;
+            }
+
+            float acc = 0.0f;
+            for (int kk = 0; kk < problem.k; ++kk) {
+                acc += a[row * problem.k + kk] * b[kk * problem.n + col];
+            }
+
+            const int offset = row * problem.n + col;
+            c[offset] = problem.alpha * acc + problem.beta * c[offset];
+        }
+    }
+
+    __global__ void wmma_tf32_kernel(GemmProblem problem,
+        const float* __restrict__ a,
+        const float* __restrict__ b,
+        float* __restrict__ c)
+    {
+        // 当前 grid 的每个 block 对应 C 的一个 16x16 tile。
+        // 当前blk负责的 C tile 全局起点是 (row0, col0)
+        // 目前是一个blk只有一个warp，一个ctile
+        const int row0 = blockIdx.y * kWmmaTileM;
+        const int col0 = blockIdx.x * kWmmaTileN;
+
+        // WMMA accumulator 会先写到这个 16x16 shared tile，再做 alpha/beta 写回。
+        __shared__ float c_tile[kWmmaTileM * kWmmaTileN];
+
+        // 先只让完整 tile 走 WMMA。边界 tile 和 K tail 后面再单独优化。
+        const bool full_tile = row0 + kWmmaTileM <= problem.m
+            && col0 + kWmmaTileN <= problem.n
+            && problem.k % kWmmaTileK == 0;
+
+        if (!full_tile) {
+            compute_fallback_tile(problem, a, b, c, row0, col0);
+            return;
+        }
+
+        // WMMA fragment 是 warp 级别的“矩阵寄存器片段”。
+        // matrix_a / matrix_b 表示 Tensor Core 输入矩阵，accumulator 表示累加器。
+        //
+        // TF32 的 WMMA tile 形状是 m16n16k8：
+        //   A fragment: 16 x 8
+        //   B fragment: 8 x 16
+        //   C fragment: 16 x 16
+        nvcuda::wmma::fragment<nvcuda::wmma::matrix_a,
+            kWmmaTileM,
+            kWmmaTileN,
+            kWmmaTileK,
+            nvcuda::wmma::precision::tf32,
+            nvcuda::wmma::row_major>
+            a_frag;
+        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b,
+            kWmmaTileM,
+            kWmmaTileN,
+            kWmmaTileK,
+            nvcuda::wmma::precision::tf32,
+            nvcuda::wmma::row_major>
+            b_frag;
+        nvcuda::wmma::fragment<nvcuda::wmma::accumulator,
+            kWmmaTileM,
+            kWmmaTileN,
+            kWmmaTileK,
+            float>
+            acc_frag;
+
+        // accumulator 初始为 0，对应 C tile 的 partial sum。
+        nvcuda::wmma::fill_fragment(acc_frag, 0.0f);
+
+        for (int k0 = 0; k0 < problem.k; k0 += kWmmaTileK) {
+            // A/B 都是 row-major 存储：
+            //   A tile 起点是 A[row0, k0]，leading dimension 是 problem.k。
+            //   B tile 起点是 B[k0, col0]，leading dimension 是 problem.n。
+            const float* a_tile = a + row0 * problem.k + k0;
+            const float* b_tile = b + k0 * problem.n + col0;
+
+            // load_matrix_sync 是 warp 协作 load。虽然看起来每个线程都调用，
+            // 但它的语义是整个 warp 一起把矩阵 tile 装进 fragment。
+            nvcuda::wmma::load_matrix_sync(a_frag, a_tile, problem.k);
+            nvcuda::wmma::load_matrix_sync(b_frag, b_tile, problem.n);
+
+            // TF32 Tensor Core 会以 TF32 精度使用输入。这里显式把 FP32 输入
+            // round 到 TF32，方便和 cuBLAS TF32 baseline 保持同一精度口径。
+            for (int idx = 0; idx < a_frag.num_elements; ++idx) {
+                a_frag.x[idx] = nvcuda::wmma::__float_to_tf32(a_frag.x[idx]);
+            }
+            for (int idx = 0; idx < b_frag.num_elements; ++idx) {
+                b_frag.x[idx] = nvcuda::wmma::__float_to_tf32(b_frag.x[idx]);
+            }
+
+            // mma_sync 对应一次 Tensor Core 矩阵乘累加：
+            //   acc_frag += a_frag * b_frag
+            nvcuda::wmma::mma_sync(acc_frag, a_frag, b_frag, acc_frag);
+        }
+
+        // WMMA accumulator 不能直接逐元素访问做 alpha/beta epilogue。
+        // 这里先把 16x16 accumulator 存到 shared memory，再由 warp 内线程写回 global C。
+        nvcuda::wmma::store_matrix_sync(c_tile, acc_frag, kWmmaTileN,
+            nvcuda::wmma::mem_row_major);
+        __syncwarp();
+
+        const int lane = threadIdx.x;
+        for (int idx = lane; idx < kWmmaTileM * kWmmaTileN; idx += kWarpSize) {
+            const int local_row = idx / kWmmaTileN;
+            const int local_col = idx % kWmmaTileN;
+            const int row = row0 + local_row;
+            const int col = col0 + local_col;
+            const int offset = row * problem.n + col;
+
+            c[offset] = problem.alpha * c_tile[idx] + problem.beta * c[offset];
+        }
+    }
+
+} // namespace
+
+void launch_wmma_tf32(const GemmProblem& problem,
+    const float* a,
+    const float* b,
+    float* c,
+    cudaStream_t stream)
+{
+    if (problem.m <= 0 || problem.n <= 0 || problem.k <= 0) {
+        throw std::invalid_argument("GEMM dimensions must be positive");
+    }
+
+    // 一个 block 一个 warp，一个 warp 一个 16x16 C tile。
+    const dim3 block(kWarpSize);
+    const dim3 grid((problem.n + kWmmaTileN - 1) / kWmmaTileN,
+        (problem.m + kWmmaTileM - 1) / kWmmaTileM);
+
+    wmma_tf32_kernel<<<grid, block, 0, stream>>>(problem, a, b, c);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace gemm

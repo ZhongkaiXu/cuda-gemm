@@ -13,6 +13,7 @@ add_library(gemm_kernels STATIC
   src/kernels/naive.cu
   src/kernels/thread_tiled.cu
   src/kernels/shared_tiled.cu
+  src/kernels/wmma_tf32.cu
   src/gemm_registry.cpp
 )
 
