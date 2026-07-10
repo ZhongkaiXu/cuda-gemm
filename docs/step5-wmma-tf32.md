@@ -175,3 +175,39 @@ __syncthreads()
 注意：因为 shared-memory WMMA 路径里有 block-level synchronization，所以当前实现只有整个 `64x32` block tile 完整、且 `K` 是 `8` 的倍数时才走 WMMA shared path。边界 block 和 K tail 暂时让整个 block 走 FP32 fallback，避免部分 warp 进入 `__syncthreads()`、部分 warp 提前返回导致死锁。
 
 这一步仍然没有使用 `cp.async`，global -> shared 是普通同步 load。后续可以继续把这段 cooperative load 替换成 `cp.async`，再做 double buffer / pipeline。
+
+## 实测结果：普通 shared staging 退步
+
+shared staging 版本 benchmark：
+
+```text
+backend,kernel,m,n,k,avg_ms,gflops,max_abs_err,max_rel_err
+cublas,cublasSgemm,1024,1024,1024,0.08448,25420,0,0
+custom,naive,1024,1024,1024,0.97623,2199.77,0.013283,0.0129523
+custom,thread_tiled_skeleton,1024,1024,1024,0.976128,2200,0.013283,0.0129523
+custom,shared_tiled_skeleton,1024,1024,1024,5.34671,401.646,0.013283,0.0129523
+custom,shared_k_tiled,1024,1024,1024,0.748237,2870.06,0.013283,0.0129523
+custom,shared_thread_tiled,1024,1024,1024,0.222822,9637.65,0.013283,0.0129523
+custom,shared_thread_tiled_double_buffer,1024,1024,1024,0.223539,9606.74,0.013283,0.0129523
+custom,shared_thread_tiled_cp_async,1024,1024,1024,0.176128,12192.7,0.013283,0.0129523
+custom,wmma_tf32,1024,1024,1024,0.306944,6996.34,0,0
+```
+
+对比上一版 multi-warp direct global-load WMMA：
+
+```text
+direct global-load WMMA: 0.212326 ms, 10114.1 GFLOPS
+ordinary shared staging: 0.306944 ms,  6996.34 GFLOPS
+```
+
+普通同步 shared staging 退步约 `30.8%`。
+
+这个实验说明，当前朴素 shared staging 没有带来收益：
+
+- `Ktile=8` 太薄，每轮都要付出 `__syncthreads()` 开销。
+- `K=1024` 时有 `128` 轮 K tile，同步开销被放大。
+- global direct load 的重复访问可能已经被 L1/L2 cache 缓解。
+- shared staging 多了 global->shared load/store、shared->fragment load，以及两次 block-level sync。
+- 当前 shared layout 也不是 Tensor Core 高性能常用 layout，可能没有匹配 WMMA shared load 的最佳访问模式。
+
+因此暂时回退到 multi-warp direct global-load WMMA 版本。后续如果继续做 shared memory，应该直接结合更合理的 K stage、double buffering、`cp.async` 或 warp-level 多 tile 复用，而不是继续沿这个普通同步 shared staging 版本推进。
