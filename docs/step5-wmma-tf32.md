@@ -211,3 +211,82 @@ ordinary shared staging: 0.306944 ms,  6996.34 GFLOPS
 - 当前 shared layout 也不是 Tensor Core 高性能常用 layout，可能没有匹配 WMMA shared load 的最佳访问模式。
 
 因此暂时回退到 multi-warp direct global-load WMMA 版本。后续如果继续做 shared memory，应该直接结合更合理的 K stage、double buffering、`cp.async` 或 warp-level 多 tile 复用，而不是继续沿这个普通同步 shared staging 版本推进。
+
+## Warp 内双 tile 复用实验
+
+在回退到 direct global-load WMMA 后，继续尝试让一个 warp 计算两个 `16x16`
+WMMA tile，用 fragment 级别的数据复用替代普通 shared staging。
+
+### 横向两个 tile：复用 A fragment
+
+第一版让一个 warp 计算横向相邻的两个 C tile：
+
+```text
+warp output: 16x32
+block output: 64x64
+
+for k0 in 0..K step 8:
+    load A[16x8] once
+    load B0[8x16]
+    load B1[8x16]
+    acc0 += A * B0
+    acc1 += A * B1
+```
+
+这版相当于复用同一个 A fragment，分别更新左右两个 `16x16` accumulator。
+
+benchmark：
+
+```text
+custom,wmma_tf32,1024,1024,1024,0.165734,12957.4,0,0
+```
+
+对比之前 multi-warp direct global-load 版本：
+
+```text
+one tile per warp: 0.212326 ms, 10114.1 GFLOPS
+two cols per warp: 0.165734 ms, 12957.4 GFLOPS
+```
+
+性能提升约 `28.1%`。这说明在当前 direct global-load WMMA 路径下，
+warp 内横向扩展、复用 A fragment 是有效的。
+
+### 纵向两个 tile：复用 B fragment
+
+随后做对照实验：让一个 warp 计算纵向相邻的两个 C tile：
+
+```text
+warp output: 32x16
+block output: 128x32
+
+for k0 in 0..K step 8:
+    load A0[16x8]
+    load A1[16x8]
+    load B[8x16] once
+    acc0 += A0 * B
+    acc1 += A1 * B
+```
+
+这个版本复用同一个 B fragment。直觉上 B 在 row-major 矩阵中跨 K 行访问，
+复用 B 可能更有价值；但实测明显退步：
+
+```text
+custom,wmma_tf32,1024,1024,1024,0.276838,7757.17,0,0
+```
+
+对比：
+
+```text
+reuse A / 16x32 warp tile: 0.165734 ms, 12957.4 GFLOPS
+reuse B / 32x16 warp tile: 0.276838 ms,  7757.17 GFLOPS
+```
+
+这个结果说明当前实现不适合沿 M 方向扩展 warp tile。可能原因包括：
+
+- A fragment 变成两次 load，抵消了 B fragment 复用收益。
+- `128x32` block 形状改变了 CTA 在 M/N 方向的调度和 cache 行为。
+- `load_matrix_sync` 对 row-major A/B fragment 的实际访存形态，不一定符合“B 跨行所以更贵”的直觉判断。
+- 两个 A fragment 加两个 accumulator 的寄存器压力和指令调度，可能比横向复用 A 更差。
+
+因此当前应保留 `16x32` / 复用 A fragment 作为下一步优化基线，
+暂时不要沿 `32x16` / 复用 B fragment 方向继续推进。
