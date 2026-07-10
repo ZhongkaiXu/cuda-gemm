@@ -13,7 +13,7 @@ namespace {
     //   1. 一个 CUDA block 放 8 个 warp，也就是 256 个线程。
     //   2. 每个 warp 负责计算横向相邻的两个 16x16 C tile。
     //   3. 整个 block 覆盖 4x4 个 WMMA tile，也就是 64x64 的 C 输出块。
-    //   4. K 方向每次用一个 16x16x8 的 WMMA 指令 tile。
+    //   4. K 方向每次用一个 16x16x8 的 WMMA 指令 tile，循环里展开连续 2 个 K tile。
     //
     // 后续优化会逐步加入：
     //   - 更合理的 shared memory staging。
@@ -22,6 +22,7 @@ namespace {
     constexpr int kWmmaTileM = 16;
     constexpr int kWmmaTileN = 16;
     constexpr int kWmmaTileK = 8;
+    constexpr int kKUnroll = 2;
     constexpr int kWarpSize = 32;
     constexpr int kBlockWmmaRows = 4;
     constexpr int kBlockWmmaCols = 2;
@@ -147,36 +148,47 @@ namespace {
         nvcuda::wmma::fill_fragment(acc_frag0, 0.0f);
         nvcuda::wmma::fill_fragment(acc_frag1, 0.0f);
 
-        for (int k0 = 0; k0 < problem.k; k0 += kWmmaTileK) {
-            // A/B 都是 row-major 存储：
-            //   A tile 起点是 A[row0, k0]，leading dimension 是 problem.k。
-            //   B tile 起点分别是 B[k0, col0] 和 B[k0, col0 + 16]。
-            // 一个 warp 横向计算两个 C tile，所以 A fragment 只需要加载一次。
-            const float* a_tile = a + row0 * problem.k + k0;
-            const float* b_tile0 = b + k0 * problem.n + col0;
-            const float* b_tile1 = b_tile0 + kWmmaTileN;
+        // K 方向每轮展开 2 个连续的 m16n16k8 WMMA tile。
+        // 这样不改变数学计算，也不额外保留两套 fragment，只是减少短循环开销，
+        // 并给编译器更多指令调度空间。
+        for (int k0 = 0; k0 < problem.k; k0 += kKUnroll * kWmmaTileK) {
+#pragma unroll
+            for (int unroll_idx = 0; unroll_idx < kKUnroll; ++unroll_idx) {
+                const int kk0 = k0 + unroll_idx * kWmmaTileK;
+                if (kk0 >= problem.k) {
+                    continue;
+                }
 
-            // load_matrix_sync 是 warp 协作 load。虽然看起来每个线程都调用，
-            // 但它的语义是整个 warp 一起把矩阵 tile 装进 fragment。
-            nvcuda::wmma::load_matrix_sync(a_frag, a_tile, problem.k);
-            nvcuda::wmma::load_matrix_sync(b_frag0, b_tile0, problem.n);
-            nvcuda::wmma::load_matrix_sync(b_frag1, b_tile1, problem.n);
+                // A/B 都是 row-major 存储：
+                //   A tile 起点是 A[row0, kk0]，leading dimension 是 problem.k。
+                //   B tile 起点分别是 B[kk0, col0] 和 B[kk0, col0 + 16]。
+                // 一个 warp 横向计算两个 C tile，所以 A fragment 只需要加载一次。
+                const float* a_tile = a + row0 * problem.k + kk0;
+                const float* b_tile0 = b + kk0 * problem.n + col0;
+                const float* b_tile1 = b_tile0 + kWmmaTileN;
 
-            // TF32 Tensor Core 会以 TF32 精度使用输入。这里显式把 FP32 输入
-            // round 到 TF32，方便和 cuBLAS TF32 baseline 保持同一精度口径。
-            for (int idx = 0; idx < a_frag.num_elements; ++idx) {
-                a_frag.x[idx] = nvcuda::wmma::__float_to_tf32(a_frag.x[idx]);
-            }
-            for (int idx = 0; idx < b_frag0.num_elements; ++idx) {
-                b_frag0.x[idx] = nvcuda::wmma::__float_to_tf32(b_frag0.x[idx]);
-            }
-            for (int idx = 0; idx < b_frag1.num_elements; ++idx) {
-                b_frag1.x[idx] = nvcuda::wmma::__float_to_tf32(b_frag1.x[idx]);
-            }
+                // load_matrix_sync 是 warp 协作 load。虽然看起来每个线程都调用，
+                // 但它的语义是整个 warp 一起把矩阵 tile 装进 fragment。
+                nvcuda::wmma::load_matrix_sync(a_frag, a_tile, problem.k);
+                nvcuda::wmma::load_matrix_sync(b_frag0, b_tile0, problem.n);
+                nvcuda::wmma::load_matrix_sync(b_frag1, b_tile1, problem.n);
 
-            // 当前 warp 复用同一个 A fragment，分别更新左右两个 C tile。
-            nvcuda::wmma::mma_sync(acc_frag0, a_frag, b_frag0, acc_frag0);
-            nvcuda::wmma::mma_sync(acc_frag1, a_frag, b_frag1, acc_frag1);
+                // TF32 Tensor Core 会以 TF32 精度使用输入。这里显式把 FP32 输入
+                // round 到 TF32，方便和 cuBLAS TF32 baseline 保持同一精度口径。
+                for (int idx = 0; idx < a_frag.num_elements; ++idx) {
+                    a_frag.x[idx] = nvcuda::wmma::__float_to_tf32(a_frag.x[idx]);
+                }
+                for (int idx = 0; idx < b_frag0.num_elements; ++idx) {
+                    b_frag0.x[idx] = nvcuda::wmma::__float_to_tf32(b_frag0.x[idx]);
+                }
+                for (int idx = 0; idx < b_frag1.num_elements; ++idx) {
+                    b_frag1.x[idx] = nvcuda::wmma::__float_to_tf32(b_frag1.x[idx]);
+                }
+
+                // 当前 warp 复用同一个 A fragment，分别更新左右两个 C tile。
+                nvcuda::wmma::mma_sync(acc_frag0, a_frag, b_frag0, acc_frag0);
+                nvcuda::wmma::mma_sync(acc_frag1, a_frag, b_frag1, acc_frag1);
+            }
         }
 
         // WMMA accumulator 不能直接逐元素访问做 alpha/beta epilogue。
