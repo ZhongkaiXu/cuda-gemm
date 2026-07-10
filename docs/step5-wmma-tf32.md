@@ -99,7 +99,7 @@ custom,wmma_tf32,1024,1024,1024,0.229018,9376.94,0,0
 
 ## 多 warp/block 版本
 
-当前代码已经把 `wmma_tf32` 从单 warp/block 升级为：
+上一版先把 `wmma_tf32` 从单 warp/block 升级为：
 
 ```text
 1 block = 8 warps = 256 threads
@@ -117,11 +117,61 @@ warp_id 2 -> block tile 内第 1 行、第 0 列的 16x16 tile
 warp_id 7 -> block tile 内第 3 行、第 1 列的 16x16 tile
 ```
 
-这一步仍然是学习版：
+这个多 warp/block 版本仍然是学习版：
 
 - 每个 warp 仍然直接从 global memory 用 `load_matrix_sync` 加载 A/B fragment。
 - 暂时没有把 A/B tile 先搬到 shared memory。
 - 暂时没有 cp.async pipeline。
 - 每个 warp 独立计算自己的 `16x16` C tile，warp 之间还没有共享 A/B 数据。
 
-预期上，这个版本应该比单 warp/block 减少一些 block 调度开销，但距离高性能 Tensor Core GEMM 仍有较大空间。下一步重点会是 shared memory staging，让多个 warp 复用同一个 block 内的 A/B tile。
+预期上，这个版本应该比单 warp/block 减少一些 block 调度开销，但距离高性能 Tensor Core GEMM 仍有较大空间。下一步重点就是 shared memory staging，让多个 warp 复用同一个 block 内的 A/B tile。
+
+## Shared memory staging 版本
+
+当前代码继续把 `wmma_tf32` 的数据路径改成：
+
+```text
+global memory
+    -> block cooperative load
+shared_a[64][8], shared_b[8][32]
+    -> each warp load_matrix_sync
+WMMA fragment
+    -> mma_sync
+accumulator
+```
+
+每轮 `k0`，整个 block 协作加载：
+
+```text
+A tile: A[block_row0 : block_row0 + 64, k0 : k0 + 8]
+B tile: B[k0 : k0 + 8, block_col0 : block_col0 + 32]
+```
+
+然后 8 个 warp 从 shared memory 中读取自己的子 tile：
+
+```text
+warp A fragment: 16 x 8
+warp B fragment: 8 x 16
+warp C tile:     16 x 16
+```
+
+这一步开始产生 block 内数据复用：
+
+- 同一行的两个 warp 负责不同 N tile，但复用同一段 A tile。
+- 同一列的四个 warp 负责不同 M tile，但复用同一段 B tile。
+
+同步结构：
+
+```text
+load A/B from global to shared
+__syncthreads()
+load_matrix_sync from shared
+mma_sync
+__syncthreads()
+```
+
+第二个 `__syncthreads()` 是为了防止某些 warp 提前进入下一轮 `k0`，覆盖 shared memory，而其他 warp 还在使用当前 shared tile。
+
+注意：因为 shared-memory WMMA 路径里有 block-level synchronization，所以当前实现只有整个 `64x32` block tile 完整、且 `K` 是 `8` 的倍数时才走 WMMA shared path。边界 block 和 K tail 暂时让整个 block 走 FP32 fallback，避免部分 warp 进入 `__syncthreads()`、部分 warp 提前返回导致死锁。
+
+这一步仍然没有使用 `cp.async`，global -> shared 是普通同步 load。后续可以继续把这段 cooperative load 替换成 `cp.async`，再做 double buffer / pipeline。
