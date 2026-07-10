@@ -28,7 +28,7 @@ std::vector<KernelInfo> registered_kernels() {
        "cp.async double-buffer version of shared_thread_tiled.",
        launch_shared_thread_tiled_cp_async},
       {"wmma_tf32",
-       "Learning Tensor Core kernel using WMMA TF32, one warp per 16x16 output tile.",
+       "Learning Tensor Core kernel using WMMA TF32, 8 warps per 64x32 output block.",
        launch_wmma_tf32},
   };
 }

@@ -83,13 +83,24 @@ ctest --test-dir build --output-on-failure
 
 当前 benchmark 服务器环境记录在 [docs/benchmark_environment.md](docs/benchmark_environment.md)。
 
-一键配置、编译并运行 `naive` 和 cuBLAS 对比：
+一键配置、编译并运行所有 custom kernel 和 cuBLAS 对比：
 
 ```bash
 ./scripts/run_benchmark.sh
 ```
 
-默认参数是 `M=N=K=1024`、`warmup=5`、`iters=20`、`kernel=naive`，结果会保存到 `results/`。可以用环境变量改参数：
+默认参数是 `M=N=K=1024`、`warmup=5`、`iters=20`、`kernel=all`，结果会保存到 `results/`。
+
+每次 benchmark 会生成带时间戳的两个文件，避免覆盖旧结果：
+
+```text
+results/YYYYMMDD_HHMMSS_<kernel>_m<M>_n<N>_k<K>_w<WARMUP>_i<ITERS>.csv
+results/YYYYMMDD_HHMMSS_<kernel>_m<M>_n<N>_k<K>_w<WARMUP>_i<ITERS>.meta.txt
+```
+
+其中 `.csv` 是性能数据，`.meta.txt` 会记录 GPU 信息、矩阵规模、cuBLAS TF32 参数、运行命令和本次性能结果。
+
+可以用环境变量改参数：
 
 ```bash
 M=2048 N=2048 K=2048 ITERS=10 ./scripts/run_benchmark.sh

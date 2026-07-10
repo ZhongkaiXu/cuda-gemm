@@ -9,19 +9,25 @@ namespace {
 
     // 这是 Tensor Core 路线的第一个学习版 kernel。
     //
-    // 当前目标不是一上来追求极致性能，而是先跑通 WMMA/TF32 的最小闭环：
-    //   1. 一个 CUDA block 只放一个 warp，也就是 32 个线程。
-    //   2. 一个 warp 负责计算一个 16x16 的 C tile。
-    //   3. K 方向每次用一个 16x16x8 的 WMMA 指令 tile。
+    // 当前目标不是一上来追求极致性能，而是先跑通 WMMA/TF32 的基本结构：
+    //   1. 一个 CUDA block 放 8 个 warp，也就是 256 个线程。
+    //   2. 每个 warp 负责计算一个 16x16 的 C tile。
+    //   3. 整个 block 覆盖 4x2 个 WMMA tile，也就是 64x32 的 C 输出块。
+    //   4. K 方向每次用一个 16x16x8 的 WMMA 指令 tile。
     //
     // 后续优化会逐步加入：
-    //   - 一个 block 多个 warp。
     //   - shared memory staging。
     //   - cp.async + Tensor Core pipeline。
+    //   - 一个 warp 计算多个 WMMA tile，提高数据复用。
     constexpr int kWmmaTileM = 16;
     constexpr int kWmmaTileN = 16;
     constexpr int kWmmaTileK = 8;
     constexpr int kWarpSize = 32;
+    constexpr int kBlockWmmaRows = 4;
+    constexpr int kBlockWmmaCols = 2;
+    constexpr int kWarpsPerBlock = kBlockWmmaRows * kBlockWmmaCols;
+    constexpr int kBlockTileM = kBlockWmmaRows * kWmmaTileM;
+    constexpr int kBlockTileN = kBlockWmmaCols * kWmmaTileN;
 
     // 边界 fallback：当 C tile 不完整，或者 K 不是 8 的倍数时，先用普通 FP32 标量
     // 计算保证 correctness。这样这个学习版 kernel 可以直接接入现有 correctness 测试。
@@ -30,12 +36,11 @@ namespace {
         const float* __restrict__ b,
         float* __restrict__ c,
         int row0,
-        int col0)
+        int col0,
+        int lane)
     {
-        const int lane = threadIdx.x;
-
-        // 一个 16x16 tile 有 256 个 C 元素。当前 block 只有 32 个线程，
-        // 所以每个线程用 idx += 32 的方式负责多个输出元素。
+        // 一个 16x16 tile 有 256 个 C 元素。这里每个 warp 独立处理自己的 tile，
+        // 所以用 lane + 32 stride 让 32 个 lane 分摊写回。
         for (int idx = lane; idx < kWmmaTileM * kWmmaTileN; idx += kWarpSize) {
             const int local_row = idx / kWmmaTileN;
             const int local_col = idx % kWmmaTileN;
@@ -61,14 +66,32 @@ namespace {
         const float* __restrict__ b,
         float* __restrict__ c)
     {
-        // 当前 grid 的每个 block 对应 C 的一个 16x16 tile。
-        // 当前blk负责的 C tile 全局起点是 (row0, col0)
-        // 目前是一个blk只有一个warp，一个ctile
-        const int row0 = blockIdx.y * kWmmaTileM;
-        const int col0 = blockIdx.x * kWmmaTileN;
+        // 这个 block 里有 8 个 warp。
+        // warp_id 表示当前线程属于 block 内第几个 warp，范围是 [0, 8)。
+        // lane 表示当前线程在自己的 warp 内编号，范围是 [0, 32)。
+        const int warp_id = threadIdx.x / kWarpSize;
+        const int lane = threadIdx.x % kWarpSize;
 
-        // WMMA accumulator 会先写到这个 16x16 shared tile，再做 alpha/beta 写回。
-        __shared__ float c_tile[kWmmaTileM * kWmmaTileN];
+        if (warp_id >= kWarpsPerBlock) {
+            return;
+        }
+
+        // 8 个 warp 被排成 4 rows x 2 cols 的 WMMA tile 网格。
+        // 每个 warp 负责其中一个 16x16 C tile。
+        const int warp_tile_row = warp_id / kBlockWmmaCols;
+        const int warp_tile_col = warp_id % kBlockWmmaCols;
+
+        // 当前 block 覆盖一个 64x32 C tile。
+        // 当前 warp 负责这个 block tile 内部的一个 16x16 子 tile。
+        const int block_row0 = blockIdx.y * kBlockTileM;
+        const int block_col0 = blockIdx.x * kBlockTileN;
+        const int row0 = block_row0 + warp_tile_row * kWmmaTileM;
+        const int col0 = block_col0 + warp_tile_col * kWmmaTileN;
+
+        // 每个 warp 都需要一个 16x16 的临时 shared tile，用来暂存 WMMA accumulator。
+        // 不同 warp 写不同区域，所以 warp 之间不需要为了这个 shared buffer 做同步。
+        __shared__ float c_tiles[kWarpsPerBlock][kWmmaTileM * kWmmaTileN];
+        float* c_tile = c_tiles[warp_id];
 
         // 先只让完整 tile 走 WMMA。边界 tile 和 K tail 后面再单独优化。
         const bool full_tile = row0 + kWmmaTileM <= problem.m
@@ -76,7 +99,7 @@ namespace {
             && problem.k % kWmmaTileK == 0;
 
         if (!full_tile) {
-            compute_fallback_tile(problem, a, b, c, row0, col0);
+            compute_fallback_tile(problem, a, b, c, row0, col0, lane);
             return;
         }
 
@@ -143,7 +166,6 @@ namespace {
             nvcuda::wmma::mem_row_major);
         __syncwarp();
 
-        const int lane = threadIdx.x;
         for (int idx = lane; idx < kWmmaTileM * kWmmaTileN; idx += kWarpSize) {
             const int local_row = idx / kWmmaTileN;
             const int local_col = idx % kWmmaTileN;
@@ -167,10 +189,10 @@ void launch_wmma_tf32(const GemmProblem& problem,
         throw std::invalid_argument("GEMM dimensions must be positive");
     }
 
-    // 一个 block 一个 warp，一个 warp 一个 16x16 C tile。
-    const dim3 block(kWarpSize);
-    const dim3 grid((problem.n + kWmmaTileN - 1) / kWmmaTileN,
-        (problem.m + kWmmaTileM - 1) / kWmmaTileM);
+    // 一个 block 有 8 个 warp，覆盖 64x32 的 C 输出块。
+    const dim3 block(kWarpsPerBlock * kWarpSize);
+    const dim3 grid((problem.n + kBlockTileN - 1) / kBlockTileN,
+        (problem.m + kBlockTileM - 1) / kBlockTileM);
 
     wmma_tf32_kernel<<<grid, block, 0, stream>>>(problem, a, b, c);
     CUDA_CHECK(cudaGetLastError());
