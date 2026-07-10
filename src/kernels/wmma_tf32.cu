@@ -13,7 +13,7 @@ namespace {
     //   1. 一个 CUDA block 放 8 个 warp，也就是 256 个线程。
     //   2. 每个 warp 负责计算横向相邻的两个 16x16 C tile。
     //   3. 整个 block 覆盖 4x4 个 WMMA tile，也就是 64x64 的 C 输出块。
-    //   4. K 方向每次用一个 16x16x8 的 WMMA 指令 tile，循环里展开连续 2 个 K tile。
+    //   4. K 方向每次用一个 16x16x8 的 WMMA 指令 tile，循环里展开连续 4 个 K tile。
     //
     // 后续优化会逐步加入：
     //   - 更合理的 shared memory staging。
@@ -22,7 +22,7 @@ namespace {
     constexpr int kWmmaTileM = 16;
     constexpr int kWmmaTileN = 16;
     constexpr int kWmmaTileK = 8;
-    constexpr int kKUnroll = 2;
+    constexpr int kKUnroll = 4;
     constexpr int kWarpSize = 32;
     constexpr int kBlockWmmaRows = 4;
     constexpr int kBlockWmmaCols = 2;
