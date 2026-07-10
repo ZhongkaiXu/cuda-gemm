@@ -148,7 +148,7 @@ namespace {
         nvcuda::wmma::fill_fragment(acc_frag0, 0.0f);
         nvcuda::wmma::fill_fragment(acc_frag1, 0.0f);
 
-        // K 方向每轮展开 2 个连续的 m16n16k8 WMMA tile。
+        // K 方向每轮展开 kKUnroll 个连续的 m16n16k8 WMMA tile。
         // 这样不改变数学计算，也不额外保留两套 fragment，只是减少短循环开销，
         // 并给编译器更多指令调度空间。
         for (int k0 = 0; k0 < problem.k; k0 += kKUnroll * kWmmaTileK) {
@@ -191,13 +191,26 @@ namespace {
             }
         }
 
+        // Benchmark 默认 alpha=1, beta=0。这种情况下不需要把 accumulator
+        // 先落到 shared memory 再做逐元素 epilogue，可以直接写回 global C。
+        if (problem.alpha == 1.0f && problem.beta == 0.0f) {
+            nvcuda::wmma::store_matrix_sync(c + row0 * problem.n + col0,
+                acc_frag0, problem.n, nvcuda::wmma::mem_row_major);
+            nvcuda::wmma::store_matrix_sync(c + row0 * problem.n + col0 + kWmmaTileN,
+                acc_frag1, problem.n, nvcuda::wmma::mem_row_major);
+            return;
+        }
+
         // WMMA accumulator 不能直接逐元素访问做 alpha/beta epilogue。
         // 这里先把两个 16x16 accumulator 存到 shared memory，再由 warp 内线程写回 global C。
         // 不同 warp 写不同区域，所以 warp 之间不需要为了这个 shared buffer 做同步。
-        __shared__ float c_tiles[kWarpsPerBlock][kWarpWmmaCols][kWmmaTileM * kWmmaTileN];
-        nvcuda::wmma::store_matrix_sync(c_tiles[warp_id][0], acc_frag0, kWmmaTileN,
+        extern __shared__ float c_tiles[];
+        float* c_tile0 = c_tiles
+            + (warp_id * kWarpWmmaCols) * kWmmaTileM * kWmmaTileN;
+        float* c_tile1 = c_tile0 + kWmmaTileM * kWmmaTileN;
+        nvcuda::wmma::store_matrix_sync(c_tile0, acc_frag0, kWmmaTileN,
             nvcuda::wmma::mem_row_major);
-        nvcuda::wmma::store_matrix_sync(c_tiles[warp_id][1], acc_frag1, kWmmaTileN,
+        nvcuda::wmma::store_matrix_sync(c_tile1, acc_frag1, kWmmaTileN,
             nvcuda::wmma::mem_row_major);
         __syncwarp();
 
@@ -210,8 +223,9 @@ namespace {
             const int col = col0 + tile_col * kWmmaTileN + local_col;
             const int offset = row * problem.n + col;
 
-            c[offset] = problem.alpha * c_tiles[warp_id][tile_col][tile_idx]
-                + problem.beta * c[offset];
+            const float* c_tile = c_tiles
+                + (warp_id * kWarpWmmaCols + tile_col) * kWmmaTileM * kWmmaTileN;
+            c[offset] = problem.alpha * c_tile[tile_idx] + problem.beta * c[offset];
         }
     }
 
@@ -232,7 +246,13 @@ void launch_wmma_tf32(const GemmProblem& problem,
     const dim3 grid((problem.n + kBlockTileN - 1) / kBlockTileN,
         (problem.m + kBlockTileM - 1) / kBlockTileM);
 
-    wmma_tf32_kernel<<<grid, block, 0, stream>>>(problem, a, b, c);
+    const std::size_t shared_bytes =
+        (problem.alpha == 1.0f && problem.beta == 0.0f)
+        ? 0
+        : static_cast<std::size_t>(kWarpsPerBlock) * kWarpWmmaCols
+            * kWmmaTileM * kWmmaTileN * sizeof(float);
+
+    wmma_tf32_kernel<<<grid, block, shared_bytes, stream>>>(problem, a, b, c);
     CUDA_CHECK(cudaGetLastError());
 }
 
