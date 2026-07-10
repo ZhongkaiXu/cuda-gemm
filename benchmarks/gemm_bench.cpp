@@ -198,6 +198,7 @@ int main(int argc, char** argv) {
 
     cublasHandle_t handle = nullptr;
     CUBLAS_CHECK(cublasCreate(&handle));
+    CUBLAS_CHECK(cublasSetMathMode(handle, CUBLAS_TF32_TENSOR_OP_MATH));
 
     std::vector<float> reference;
     if (options.verify) {
