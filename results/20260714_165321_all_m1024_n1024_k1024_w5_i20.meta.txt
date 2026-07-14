@@ -1,0 +1,55 @@
+timestamp=20260714_165321
+root_dir=/root/cuda-gemm
+build_dir=/root/cuda-gemm/build
+build_type=Release
+cuda_arch=sm_86
+kernel=all
+problem_m=1024
+problem_n=1024
+problem_k=1024
+warmup=5
+iters=20
+gemm_alpha=1.0
+gemm_beta=0.0
+git_head=4b20894
+git_dirty=1
+
+[cuBLAS]
+api=cublasSgemm
+math_mode=CUBLAS_TF32_TENSOR_OP_MATH
+storage=row-major input matrices
+cuBLAS_interpretation=C^T = B^T * A^T
+op_a=CUBLAS_OP_N
+op_b=CUBLAS_OP_N
+m_arg=N=1024
+n_arg=M=1024
+k_arg=K=1024
+lda_for_B=N=1024
+ldb_for_A=K=1024
+ldc_for_C=N=1024
+
+[GPU]
+GPU 0: NVIDIA GeForce RTX 3090 (UUID: GPU-2d3cf6dc-8ab1-24f9-34cf-87417c41a94f)
+NVIDIA GeForce RTX 3090, GPU-2d3cf6dc-8ab1-24f9-34cf-87417c41a94f, 550.163.01, 24576 MiB
+
+[CUDA]
+nvcc: NVIDIA (R) Cuda compiler driver
+Copyright (c) 2005-2024 NVIDIA Corporation
+Built on Thu_Mar_28_02:18:24_PDT_2024
+Cuda compilation tools, release 12.4, V12.4.131
+Build cuda_12.4.r12.4/compiler.34097967_0
+
+[Command]
+KERNEL=all M=1024 N=1024 K=1024 WARMUP=5 ITERS=20 CUDA_ARCH=86 /root/cuda-gemm/scripts/run_benchmark.sh
+
+[Performance]
+backend,kernel,m,n,k,avg_ms,gflops,max_abs_err,max_rel_err
+cublas,cublasSgemm,1024,1024,1024,0.0843776,25450.9,0,0
+custom,naive,1024,1024,1024,0.975718,2200.93,0.013283,0.0129523
+custom,thread_tiled_skeleton,1024,1024,1024,0.975821,2200.69,0.013283,0.0129523
+custom,shared_tiled_skeleton,1024,1024,1024,4.81772,445.747,0.013283,0.0129523
+custom,shared_k_tiled,1024,1024,1024,0.632832,3393.45,0.013283,0.0129523
+custom,shared_thread_tiled,1024,1024,1024,0.222771,9639.86,0.013283,0.0129523
+custom,shared_thread_tiled_double_buffer,1024,1024,1024,0.223898,9591.36,0.013283,0.0129523
+custom,shared_thread_tiled_cp_async,1024,1024,1024,0.17623,12185.7,0.013283,0.0129523
+custom,wmma_tf32,1024,1024,1024,0.276838,7757.17,0,0
