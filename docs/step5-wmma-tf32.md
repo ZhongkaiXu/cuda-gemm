@@ -392,5 +392,44 @@ direct global store epilogue for alpha=1,beta=0
 - 一个 warp 纵向两个 tile，复用 B fragment。
 - K loop unroll 到 `8`。
 
-下一阶段如果继续推进，优先考虑更结构性的 shared K-stage，例如 `K stage = 32`，
-而不是回到普通薄 K tile shared staging。
+### Shared K-stage=32 再实验
+
+在 direct global-load 版本达到 `14899.8 GFLOPS` 后，又尝试了一版更厚的
+shared staging：
+
+```text
+block output: 64x64
+warp output: 16x32
+K stage: 32
+
+每个 K stage:
+    block 协作加载 A[64x32] 到 shared
+    block 协作加载 B[32x64] 到 shared
+    global -> shared 使用 float4 vectorized load
+    __syncthreads()
+
+    stage 内执行 4 个 m16n16k8 WMMA tile
+    __syncthreads()
+```
+
+这个实验的目的，是验证之前 shared staging 失败是否只是因为 `Ktile=8` 太薄。
+但实测结果仍然明显退步：
+
+```text
+direct global-load baseline:    0.144128 ms, 14899.8 GFLOPS
+shared K-stage=32 + float4:     0.190003 ms, 11302.4 GFLOPS
+```
+
+这说明在当前 WMMA API 学习版里，显式 shared staging 仍然没有赢过 direct
+global load + cache。可能原因包括：
+
+- 每个 `K stage=32` 仍然需要两次 block-level synchronization，`K=1024` 时一共 `32` 个 stage。
+- 数据路径多了 global -> shared 写入和 shared -> WMMA fragment 读取。
+- direct global-load 版本里的重复 A/B fragment 访问，可能已经被 L1/L2 cache 缓解。
+- 当前 shared layout 是普通 row-major，不一定适合 Tensor Core shared-memory feed。
+- 如果不进入更底层的 `ldmatrix` / `mma` / shared swizzle，WMMA shared load 的收益空间有限。
+
+因此这版 shared K-stage=32 也回退。下一阶段不再继续堆同步 shared staging；
+如果继续围绕 shared memory 优化，应直接进入更底层的 `ldmatrix + mma`、
+shared layout swizzle 和 `cp.async` pipeline。否则，短期内应回到 direct
+global-load 主线，尝试更大的 CTA/warp tile 形状。
