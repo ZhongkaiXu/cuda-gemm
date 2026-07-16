@@ -64,20 +64,24 @@ K 方向也沿用 WMMA 主线里有效的 `kKUnroll=4`。这不改变每条 MMA 
 只是把连续 4 个 `m16n8k8` K tile 放进同一层循环里，减少短循环开销，并给编译器
 更多调度空间。
 
-## 第二轮优化：scalar register fragments
+当前 fast path 要求 `K` 是 `kKUnroll * 8 = 32` 的倍数。这样主循环不需要在每个
+unroll step 检查 K tail；非 32 倍数问题仍走 scalar fallback，保证 correctness。
 
-`mma.sync` 的 A/B fragment 和 accumulator 本质上都是 per-lane register。为了让
-ptxas 更明确地把它们保留在寄存器里，当前代码避免使用：
+同时把每个 lane 固定不变的 A/B 行列 offset 提到 K loop 外。这样内层只根据 `kk0`
+生成当前 K tile 的地址，减少重复整数地址计算。
 
-```cpp
-float acc[4];
-unsigned a_frag[4];
-unsigned b_frag[2];
+### Scalar register fragments 失败实验
+
+曾尝试把 `float acc[4]`、`unsigned a_frag[4]`、`unsigned b_frag[2]` 全部改成显式
+标量，目的是避免潜在 local memory spill。实测没有收益：
+
+```text
+array fragment version:  0.146022 ms, 14706.5 GFLOPS
+scalar fragment version: 0.146842 ms, 14624.5 GFLOPS
 ```
 
-这种小数组形式。数组即使很小，也可能因为索引或函数传参产生 local memory spill。
-因此当前版本把 A/B fragment 和每个 accumulator 元素都写成显式标量，并且 epilogue
-也显式写 4 个 store，避免 `acc[i]` 动态索引。
+这说明当前瓶颈不在这些小数组的 spill，或者标量化带来的寄存器压力/调度变化抵消了
+收益。因此已回退到 array fragment 写法，暂时不继续沿这个方向推进。
 
 ## 核心 PTX 指令
 
