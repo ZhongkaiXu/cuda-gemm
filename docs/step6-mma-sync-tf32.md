@@ -64,6 +64,21 @@ K 方向也沿用 WMMA 主线里有效的 `kKUnroll=4`。这不改变每条 MMA 
 只是把连续 4 个 `m16n8k8` K tile 放进同一层循环里，减少短循环开销，并给编译器
 更多调度空间。
 
+## 第二轮优化：scalar register fragments
+
+`mma.sync` 的 A/B fragment 和 accumulator 本质上都是 per-lane register。为了让
+ptxas 更明确地把它们保留在寄存器里，当前代码避免使用：
+
+```cpp
+float acc[4];
+unsigned a_frag[4];
+unsigned b_frag[2];
+```
+
+这种小数组形式。数组即使很小，也可能因为索引或函数传参产生 local memory spill。
+因此当前版本把 A/B fragment 和每个 accumulator 元素都写成显式标量，并且 epilogue
+也显式写 4 个 store，避免 `acc[i]` 动态索引。
+
 ## 核心 PTX 指令
 
 ```ptx
