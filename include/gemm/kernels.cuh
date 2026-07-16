@@ -52,4 +52,10 @@ void launch_wmma_tf32(const GemmProblem& problem,
                       float* c,
                       cudaStream_t stream);
 
+void launch_mma_sync_tf32(const GemmProblem& problem,
+                          const float* a,
+                          const float* b,
+                          float* c,
+                          cudaStream_t stream);
+
 }  // namespace gemm

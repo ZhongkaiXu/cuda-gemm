@@ -13,7 +13,7 @@ struct ErrorTolerance {
 };
 
 ErrorTolerance tolerance_for_kernel(const gemm::KernelInfo& kernel) {
-  if (kernel.name == "wmma_tf32") {
+  if (kernel.name == "wmma_tf32" || kernel.name == "mma_sync_tf32") {
     return {5.0e-2, 2.0e-2};
   }
   return {};
