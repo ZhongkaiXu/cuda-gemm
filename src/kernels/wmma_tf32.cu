@@ -13,7 +13,9 @@ namespace {
     //   1. 一个 CUDA block 放 8 个 warp，也就是 256 个线程。
     //   2. 每个 warp 负责计算横向相邻的两个 16x16 C tile。
     //   3. 整个 block 覆盖 4x4 个 WMMA tile，也就是 64x64 的 C 输出块。
-    //   4. K 方向每次用一个 16x16x8 的 WMMA 指令 tile，循环里展开连续 4 个 K tile。
+    //   4. K 方向每次用一个 16x16x8 的 WMMA 指令 tile。
+    //   5. 每个 block 每轮把 K=32 的 A/B stage 搬到 shared memory，再在 shared
+    //      里连续执行 4 个 WMMA K tile。
     //
     // 后续优化会逐步加入：
     //   - 更合理的 shared memory staging。
@@ -23,6 +25,8 @@ namespace {
     constexpr int kWmmaTileN = 16;
     constexpr int kWmmaTileK = 8;
     constexpr int kKUnroll = 4;
+    constexpr int kStageK = kKUnroll * kWmmaTileK;
+    constexpr int kVecWidth = 4;
     constexpr int kWarpSize = 32;
     constexpr int kBlockWmmaRows = 4;
     constexpr int kBlockWmmaCols = 2;
@@ -92,12 +96,13 @@ namespace {
         const int row0 = block_row0 + warp_tile_row * kWmmaTileM;
         const int col0 = block_col0 + warp_tile_col * kWarpWmmaCols * kWmmaTileN;
 
-        // 先只让完整 16x32 warp tile 走 WMMA。边界 tile 和 K tail 后面再单独优化。
-        const bool full_tile = row0 + kWmmaTileM <= problem.m
-            && col0 + kWarpWmmaCols * kWmmaTileN <= problem.n
-            && problem.k % kWmmaTileK == 0;
+        // 这个版本带 block-level synchronization，所以必须让整个 block 统一进入
+        // shared staging 路径。边界 block 或 K 不能整除 stage 时，整个 block 都走 fallback。
+        const bool full_block = block_row0 + kBlockTileM <= problem.m
+            && block_col0 + kBlockTileN <= problem.n
+            && problem.k % kStageK == 0;
 
-        if (!full_tile) {
+        if (!full_block) {
             compute_fallback_tile(problem, a, b, c, row0, col0, lane);
             compute_fallback_tile(problem, a, b, c, row0, col0 + kWmmaTileN, lane);
             return;
@@ -148,30 +153,86 @@ namespace {
         nvcuda::wmma::fill_fragment(acc_frag0, 0.0f);
         nvcuda::wmma::fill_fragment(acc_frag1, 0.0f);
 
-        // K 方向每轮展开 kKUnroll 个连续的 m16n16k8 WMMA tile。
-        // 这样不改变数学计算，也不额外保留两套 fragment，只是减少短循环开销，
-        // 并给编译器更多指令调度空间。
-        for (int k0 = 0; k0 < problem.k; k0 += kKUnroll * kWmmaTileK) {
+        // 当前 block 覆盖 64x64 的 C tile。每个 K stage 先由整个 block 协作加载：
+        //   shared_a: A[block_row0 : block_row0 + 64, k0 : k0 + 32]
+        //   shared_b: B[k0 : k0 + 32, block_col0 : block_col0 + 64]
+        // 然后每个 warp 从 shared 中读取自己的 16x8 A fragment 和两个 8x16 B fragment。
+        __shared__ float shared_a[kBlockTileM][kStageK];
+        __shared__ float shared_b[kStageK][kBlockTileN];
+        const int tid = threadIdx.x;
+        const int threads_per_block = blockDim.x;
+
+        for (int k0 = 0; k0 < problem.k; k0 += kStageK) {
+            // A stage 每行有 32 个 float，也就是 8 个 float4。
+            // 每个 copy 任务搬同一行上连续 4 个 K 元素。
+            constexpr int kAVectorsPerRow = kStageK / kVecWidth;
+            for (int vec_idx = tid; vec_idx < kBlockTileM * kAVectorsPerRow;
+                 vec_idx += threads_per_block) {
+                const int local_row = vec_idx / kAVectorsPerRow;
+                const int local_k = (vec_idx % kAVectorsPerRow) * kVecWidth;
+                const int global_offset = (block_row0 + local_row) * problem.k
+                    + k0 + local_k;
+
+                if (global_offset % kVecWidth == 0) {
+                    const float4 value =
+                        *reinterpret_cast<const float4*>(&a[global_offset]);
+                    shared_a[local_row][local_k + 0] = value.x;
+                    shared_a[local_row][local_k + 1] = value.y;
+                    shared_a[local_row][local_k + 2] = value.z;
+                    shared_a[local_row][local_k + 3] = value.w;
+                } else {
+                    for (int lane = 0; lane < kVecWidth; ++lane) {
+                        shared_a[local_row][local_k + lane] =
+                            a[global_offset + lane];
+                    }
+                }
+            }
+
+            // B stage 每行有 64 个 float，也就是 16 个 float4。
+            // 每个 copy 任务搬同一 K 行上连续 4 个列元素。
+            constexpr int kBVectorsPerRow = kBlockTileN / kVecWidth;
+            for (int vec_idx = tid; vec_idx < kStageK * kBVectorsPerRow;
+                 vec_idx += threads_per_block) {
+                const int local_k = vec_idx / kBVectorsPerRow;
+                const int local_col = (vec_idx % kBVectorsPerRow) * kVecWidth;
+                const int global_offset = (k0 + local_k) * problem.n
+                    + block_col0 + local_col;
+
+                if (global_offset % kVecWidth == 0) {
+                    const float4 value =
+                        *reinterpret_cast<const float4*>(&b[global_offset]);
+                    shared_b[local_k][local_col + 0] = value.x;
+                    shared_b[local_k][local_col + 1] = value.y;
+                    shared_b[local_k][local_col + 2] = value.z;
+                    shared_b[local_k][local_col + 3] = value.w;
+                } else {
+                    for (int lane = 0; lane < kVecWidth; ++lane) {
+                        shared_b[local_k][local_col + lane] =
+                            b[global_offset + lane];
+                    }
+                }
+            }
+
+            __syncthreads();
+
+            // K stage=32 内部正好包含 4 个 m16n16k8 WMMA tile。
 #pragma unroll
             for (int unroll_idx = 0; unroll_idx < kKUnroll; ++unroll_idx) {
-                const int kk0 = k0 + unroll_idx * kWmmaTileK;
-                if (kk0 >= problem.k) {
-                    continue;
-                }
+                const int local_k = unroll_idx * kWmmaTileK;
 
-                // A/B 都是 row-major 存储：
-                //   A tile 起点是 A[row0, kk0]，leading dimension 是 problem.k。
-                //   B tile 起点分别是 B[kk0, col0] 和 B[kk0, col0 + 16]。
-                // 一个 warp 横向计算两个 C tile，所以 A fragment 只需要加载一次。
-                const float* a_tile = a + row0 * problem.k + kk0;
-                const float* b_tile0 = b + kk0 * problem.n + col0;
+                // A fragment 取当前 warp 的 16 行和当前 K stage 内的 8 列。
+                // B fragment 取当前 warp 左/右两个 16 列输出 tile 对应的两块 8x16。
+                const float* a_tile =
+                    &shared_a[warp_tile_row * kWmmaTileM][local_k];
+                const float* b_tile0 =
+                    &shared_b[local_k][warp_tile_col * kWarpWmmaCols * kWmmaTileN];
                 const float* b_tile1 = b_tile0 + kWmmaTileN;
 
                 // load_matrix_sync 是 warp 协作 load。虽然看起来每个线程都调用，
                 // 但它的语义是整个 warp 一起把矩阵 tile 装进 fragment。
-                nvcuda::wmma::load_matrix_sync(a_frag, a_tile, problem.k);
-                nvcuda::wmma::load_matrix_sync(b_frag0, b_tile0, problem.n);
-                nvcuda::wmma::load_matrix_sync(b_frag1, b_tile1, problem.n);
+                nvcuda::wmma::load_matrix_sync(a_frag, a_tile, kStageK);
+                nvcuda::wmma::load_matrix_sync(b_frag0, b_tile0, kBlockTileN);
+                nvcuda::wmma::load_matrix_sync(b_frag1, b_tile1, kBlockTileN);
 
                 // TF32 Tensor Core 会以 TF32 精度使用输入。这里显式把 FP32 输入
                 // round 到 TF32，方便和 cuBLAS TF32 baseline 保持同一精度口径。
@@ -189,6 +250,9 @@ namespace {
                 nvcuda::wmma::mma_sync(acc_frag0, a_frag, b_frag0, acc_frag0);
                 nvcuda::wmma::mma_sync(acc_frag1, a_frag, b_frag1, acc_frag1);
             }
+
+            // 等所有 warp 都用完当前 shared stage，再进入下一轮覆盖 shared memory。
+            __syncthreads();
         }
 
         // Benchmark 默认 alpha=1, beta=0。这种情况下不需要把 accumulator
