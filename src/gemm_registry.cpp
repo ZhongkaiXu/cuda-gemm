@@ -33,6 +33,9 @@ std::vector<KernelInfo> registered_kernels() {
       {"mma_sync_tf32",
        "Low-level Tensor Core kernel using inline PTX mma.sync TF32 on sm_80+. One warp computes a 16x32 output tile.",
        launch_mma_sync_tf32},
+      {"mma_sync_tf32_pipeline",
+       "Pipelined inline-PTX TF32 kernel with cp.async double buffering and bank-aware shared-memory layouts.",
+       launch_mma_sync_tf32_pipeline},
   };
 }
 

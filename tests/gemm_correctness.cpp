@@ -13,7 +13,8 @@ struct ErrorTolerance {
 };
 
 ErrorTolerance tolerance_for_kernel(const gemm::KernelInfo& kernel) {
-  if (kernel.name == "wmma_tf32" || kernel.name == "mma_sync_tf32") {
+  if (kernel.name == "wmma_tf32" || kernel.name == "mma_sync_tf32" ||
+      kernel.name == "mma_sync_tf32_pipeline") {
     return {5.0e-2, 2.0e-2};
   }
   return {};
@@ -98,6 +99,7 @@ int main() {
         {8, 8, 8, 1.0f, 0.0f},
         {16, 16, 8, 1.0f, 0.0f},
         {64, 32, 8, 1.0f, 0.0f},
+        {64, 64, 32, 0.75f, 0.25f},
         {31, 17, 23, 1.0f, 0.0f},
         {64, 65, 33, 0.75f, 0.25f},
     };

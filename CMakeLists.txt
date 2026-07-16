@@ -15,6 +15,7 @@ add_library(gemm_kernels STATIC
   src/kernels/shared_tiled.cu
   src/kernels/wmma_tf32.cu
   src/kernels/mma_sync_tf32.cu
+  src/kernels/mma_sync_tf32_pipeline.cu
   src/gemm_registry.cpp
 )
 

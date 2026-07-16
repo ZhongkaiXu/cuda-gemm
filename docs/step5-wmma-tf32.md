@@ -427,9 +427,11 @@ global load + cache。可能原因包括：
 - 数据路径多了 global -> shared 写入和 shared -> WMMA fragment 读取。
 - direct global-load 版本里的重复 A/B fragment 访问，可能已经被 L1/L2 cache 缓解。
 - 当前 shared layout 是普通 row-major，不一定适合 Tensor Core shared-memory feed。
-- 如果不进入更底层的 `ldmatrix` / `mma` / shared swizzle，WMMA shared load 的收益空间有限。
+- 如果不进入更底层的 `mma.sync`、shared swizzle 和异步流水线，
+  WMMA shared load 的收益空间有限。
 
 因此这版 shared K-stage=32 也回退。下一阶段不再继续堆同步 shared staging；
-如果继续围绕 shared memory 优化，应直接进入更底层的 `ldmatrix + mma`、
-shared layout swizzle 和 `cp.async` pipeline。否则，短期内应回到 direct
-global-load 主线，尝试更大的 CTA/warp tile 形状。
+如果继续围绕 shared memory 优化，应直接进入更底层的 `mma.sync`、
+shared layout swizzle 和 `cp.async` pipeline。TF32 operand 是 32-bit register
+fragment，不直接照搬 FP16/BF16 的 `ldmatrix.b16` 路线。否则，短期内应回到
+direct global-load 主线，尝试更大的 CTA/warp tile 形状。

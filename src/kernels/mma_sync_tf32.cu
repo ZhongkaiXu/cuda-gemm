@@ -15,8 +15,9 @@ namespace {
 // One warp computes a 16x32 output tile by issuing four m16n8k8 instructions.
 // All four N-side slices reuse the same A fragment, mirroring the useful
 // "reuse A" idea from the WMMA line while exposing the actual per-lane register
-// layout. The next step can replace the direct global loads below with shared
-// memory + ldmatrix.
+// layout. The next step replaces the direct global loads below with a
+// cp.async + shared-memory pipeline. TF32 operands occupy 32-bit registers, so
+// unlike FP16/BF16 this path uses regular shared loads rather than ldmatrix.
 constexpr int kMmaTileM = 16;
 constexpr int kMmaTileN = 8;
 constexpr int kMmaTileK = 8;
