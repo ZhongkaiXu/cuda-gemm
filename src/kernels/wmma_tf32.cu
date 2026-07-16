@@ -12,7 +12,7 @@ namespace {
     // 当前目标不是一上来追求极致性能，而是先跑通 WMMA/TF32 的基本结构：
     //   1. 一个 CUDA block 放 8 个 warp，也就是 256 个线程。
     //   2. 每个 warp 负责计算横向相邻的两个 16x16 C tile。
-    //   3. 整个 block 覆盖 4x4 个 WMMA tile，也就是 64x64 的 C 输出块。
+    //   3. 整个 block 覆盖 2x8 个 WMMA tile，也就是 32x128 的 C 输出块。
     //   4. K 方向每次用一个 16x16x8 的 WMMA 指令 tile，循环里展开连续 4 个 K tile。
     //
     // 后续优化会逐步加入：
@@ -24,8 +24,8 @@ namespace {
     constexpr int kWmmaTileK = 8;
     constexpr int kKUnroll = 4;
     constexpr int kWarpSize = 32;
-    constexpr int kBlockWmmaRows = 4;
-    constexpr int kBlockWmmaCols = 2;
+    constexpr int kBlockWmmaRows = 2;
+    constexpr int kBlockWmmaCols = 4;
     constexpr int kWarpWmmaCols = 2;
     constexpr int kWarpsPerBlock = kBlockWmmaRows * kBlockWmmaCols;
     constexpr int kBlockTileM = kBlockWmmaRows * kWmmaTileM;
@@ -78,12 +78,12 @@ namespace {
             return;
         }
 
-        // 8 个 warp 被排成 4 rows x 2 cols 的 warp 网格。
+        // 8 个 warp 被排成 2 rows x 4 cols 的 warp 网格。
         // 每个 warp 负责其中一个 16x32 C tile，也就是两个 16x16 WMMA tile。
         const int warp_tile_row = warp_id / kBlockWmmaCols;
         const int warp_tile_col = warp_id % kBlockWmmaCols;
 
-        // 当前 block 覆盖一个 64x64 C tile。
+        // 当前 block 覆盖一个 32x128 C tile。
         // 当前 warp 负责这个 block tile 内部的一个 16x32 子 tile。
         const int block_row0 = blockIdx.y * kBlockTileM;
         const int block_col0 = blockIdx.x * kBlockTileN;
@@ -241,7 +241,7 @@ void launch_wmma_tf32(const GemmProblem& problem,
         throw std::invalid_argument("GEMM dimensions must be positive");
     }
 
-    // 一个 block 有 8 个 warp，覆盖 64x64 的 C 输出块。
+    // 一个 block 有 8 个 warp，覆盖 32x128 的 C 输出块。
     const dim3 block(kWarpsPerBlock * kWarpSize);
     const dim3 grid((problem.n + kBlockTileN - 1) / kBlockTileN,
         (problem.m + kBlockTileM - 1) / kBlockTileM);
