@@ -24,19 +24,45 @@ WMMA API 会隐藏这些细节，所以这一阶段先用 inline PTX 写最小�
 
 ```text
 1 block = 8 warps = 256 threads
-1 warp computes one 16x16 C tile
-1 block computes 64x32 C
+1 warp computes one 16x32 C tile
+1 block computes 64x64 C
 ```
 
-每个 warp 内部用两条 `m16n8k8` TF32 MMA 指令覆盖一个 `16x16` 输出 tile：
+每个 warp 内部用四条 `m16n8k8` TF32 MMA 指令覆盖一个 `16x32` 输出 tile：
 
 ```text
-left  half: C[16x8]  += A[16x8] * B_left[8x8]
-right half: C[16x8]  += A[16x8] * B_right[8x8]
+slice 0: C[16x8] += A[16x8] * B0[8x8]
+slice 1: C[16x8] += A[16x8] * B1[8x8]
+slice 2: C[16x8] += A[16x8] * B2[8x8]
+slice 3: C[16x8] += A[16x8] * B3[8x8]
 ```
 
-这样 A fragment 在左右两个半 tile 之间复用，保留了 WMMA 路线里有效的
+这样 A fragment 在四个 N 方向 slice 之间复用，保留了 WMMA 路线里有效的
 “横向扩展、复用 A”思想。
+
+## 第一轮优化：16x32 warp tile
+
+最小 skeleton 初版是每 warp 计算一个 `16x16` C tile，对应两条 `m16n8k8`
+MMA 指令。实测只有：
+
+```text
+custom,mma_sync_tf32,1024,1024,1024,0.18816,11413.1,0,0
+```
+
+这说明底层 MMA skeleton 已经跑通，但还没有充分摊薄 A fragment load 和 epilogue
+开销。因此第一轮优化改成：
+
+```text
+warp output: 16x32
+per K tile: load A once, load four B fragments, issue four m16n8k8 MMA
+```
+
+同时为 benchmark 默认的 `alpha=1,beta=0` 添加 direct global store epilogue，避免
+通用 epilogue 里的额外 C load 和 scalar multiply/add。
+
+K 方向也沿用 WMMA 主线里有效的 `kKUnroll=4`。这不改变每条 MMA 指令的数学形状，
+只是把连续 4 个 `m16n8k8` K tile 放进同一层循环里，减少短循环开销，并给编译器
+更多调度空间。
 
 ## 核心 PTX 指令
 

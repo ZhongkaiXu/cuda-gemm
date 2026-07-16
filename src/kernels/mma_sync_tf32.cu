@@ -12,15 +12,17 @@ namespace {
 //
 //   mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
 //
-// One warp computes a 16x16 output tile by issuing two m16n8k8 instructions:
-// the left 16x8 half and the right 16x8 half. A is reused across both halves,
-// which mirrors the useful "reuse A" idea from the WMMA line while exposing the
-// actual per-lane register layout. The next step can replace the direct global
-// loads below with shared memory + ldmatrix.
+// One warp computes a 16x32 output tile by issuing four m16n8k8 instructions.
+// All four N-side slices reuse the same A fragment, mirroring the useful
+// "reuse A" idea from the WMMA line while exposing the actual per-lane register
+// layout. The next step can replace the direct global loads below with shared
+// memory + ldmatrix.
 constexpr int kMmaTileM = 16;
 constexpr int kMmaTileN = 8;
 constexpr int kMmaTileK = 8;
-constexpr int kWarpOutputN = 2 * kMmaTileN;
+constexpr int kKUnroll = 4;
+constexpr int kWarpMmaTilesN = 4;
+constexpr int kWarpOutputN = kWarpMmaTilesN * kMmaTileN;
 constexpr int kWarpSize = 32;
 
 constexpr int kBlockWarpRows = 4;
@@ -144,6 +146,25 @@ __device__ __forceinline__ void store_accumulator_fragment(
   }
 }
 
+__device__ __forceinline__ void store_accumulator_fragment_direct(
+    const GemmProblem problem,
+    const float acc[4],
+    float* __restrict__ c,
+    int row0,
+    int col0,
+    int group_id,
+    int thread_id_in_group) {
+  // Benchmark hot path: alpha=1, beta=0. Avoid the extra global C load and
+  // scalar multiply/add used by the generic epilogue.
+  for (int i = 0; i < 4; ++i) {
+    const int local_row = (i < 2) ? group_id : group_id + 8;
+    const int local_col = thread_id_in_group * 2 + (i & 1);
+    const int row = row0 + local_row;
+    const int col = col0 + local_col;
+    c[row * problem.n + col] = acc[i];
+  }
+}
+
 __global__ void mma_sync_tf32_kernel(GemmProblem problem,
                                      const float* __restrict__ a,
                                      const float* __restrict__ b,
@@ -173,28 +194,65 @@ __global__ void mma_sync_tf32_kernel(GemmProblem problem,
   const int group_id = lane >> 2;
   const int thread_id_in_group = lane & 3;
 
-  float acc_left[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  float acc_right[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-  for (int kk0 = 0; kk0 < problem.k; kk0 += kMmaTileK) {
-    unsigned a_frag[4];
-    unsigned b_frag_left[2];
-    unsigned b_frag_right[2];
+  for (int k0 = 0; k0 < problem.k; k0 += kKUnroll * kMmaTileK) {
+#pragma unroll
+    for (int unroll_idx = 0; unroll_idx < kKUnroll; ++unroll_idx) {
+      const int kk0 = k0 + unroll_idx * kMmaTileK;
+      if (kk0 >= problem.k) {
+        continue;
+      }
 
-    load_a_fragment(problem, a, row0, kk0, group_id, thread_id_in_group,
-                    a_frag);
-    load_b_fragment(problem, b, kk0, col0, group_id, thread_id_in_group,
-                    b_frag_left);
-    load_b_fragment(problem, b, kk0, col0 + kMmaTileN, group_id,
-                    thread_id_in_group, b_frag_right);
+      unsigned a_frag[4];
+      unsigned b_frag0[2];
+      unsigned b_frag1[2];
+      unsigned b_frag2[2];
+      unsigned b_frag3[2];
 
-    mma_m16n8k8_tf32(a_frag, b_frag_left, acc_left);
-    mma_m16n8k8_tf32(a_frag, b_frag_right, acc_right);
+      load_a_fragment(problem, a, row0, kk0, group_id, thread_id_in_group,
+                      a_frag);
+      load_b_fragment(problem, b, kk0, col0, group_id, thread_id_in_group,
+                      b_frag0);
+      load_b_fragment(problem, b, kk0, col0 + kMmaTileN, group_id,
+                      thread_id_in_group, b_frag1);
+      load_b_fragment(problem, b, kk0, col0 + 2 * kMmaTileN, group_id,
+                      thread_id_in_group, b_frag2);
+      load_b_fragment(problem, b, kk0, col0 + 3 * kMmaTileN, group_id,
+                      thread_id_in_group, b_frag3);
+
+      mma_m16n8k8_tf32(a_frag, b_frag0, acc0);
+      mma_m16n8k8_tf32(a_frag, b_frag1, acc1);
+      mma_m16n8k8_tf32(a_frag, b_frag2, acc2);
+      mma_m16n8k8_tf32(a_frag, b_frag3, acc3);
+    }
   }
 
-  store_accumulator_fragment(problem, acc_left, c, row0, col0, group_id,
+  if (problem.alpha == 1.0f && problem.beta == 0.0f) {
+    store_accumulator_fragment_direct(problem, acc0, c, row0, col0, group_id,
+                                      thread_id_in_group);
+    store_accumulator_fragment_direct(problem, acc1, c, row0,
+                                      col0 + kMmaTileN, group_id,
+                                      thread_id_in_group);
+    store_accumulator_fragment_direct(problem, acc2, c, row0,
+                                      col0 + 2 * kMmaTileN, group_id,
+                                      thread_id_in_group);
+    store_accumulator_fragment_direct(problem, acc3, c, row0,
+                                      col0 + 3 * kMmaTileN, group_id,
+                                      thread_id_in_group);
+    return;
+  }
+
+  store_accumulator_fragment(problem, acc0, c, row0, col0, group_id,
                              thread_id_in_group);
-  store_accumulator_fragment(problem, acc_right, c, row0, col0 + kMmaTileN,
+  store_accumulator_fragment(problem, acc1, c, row0, col0 + kMmaTileN,
+                             group_id, thread_id_in_group);
+  store_accumulator_fragment(problem, acc2, c, row0, col0 + 2 * kMmaTileN,
+                             group_id, thread_id_in_group);
+  store_accumulator_fragment(problem, acc3, c, row0, col0 + 3 * kMmaTileN,
                              group_id, thread_id_in_group);
 }
 

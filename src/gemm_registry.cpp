@@ -31,7 +31,7 @@ std::vector<KernelInfo> registered_kernels() {
        "Learning Tensor Core kernel using WMMA TF32, 16 warps per 64x128 output block.",
        launch_wmma_tf32},
       {"mma_sync_tf32",
-       "Low-level Tensor Core kernel using inline PTX mma.sync TF32 on sm_80+. One warp computes a 16x16 output tile.",
+       "Low-level Tensor Core kernel using inline PTX mma.sync TF32 on sm_80+. One warp computes a 16x32 output tile.",
        launch_mma_sync_tf32},
   };
 }
